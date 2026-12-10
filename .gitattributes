@@ -1,0 +1,9 @@
+# Text files are normalized to LF in the repository and checked out with the
+# platform's native line endings.
+* text=auto
+
+# Batch files must have CRLF endings to behave reliably under cmd.exe.
+*.bat text eol=crlf
+
+# PowerShell 5.1 parses files more reliably with CRLF endings.
+*.ps1 text eol=crlf

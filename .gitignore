@@ -1,0 +1,52 @@
+# Build output
+/build/
+/out/
+/cmake-build-*/
+/build-*/
+/Testing/
+/compile_commands.json
+
+# CMake files written by an in-source configuration
+/CMakeCache.txt
+/CMakeFiles/
+/CTestTestfile.cmake
+/Makefile
+/cmake_install.cmake
+/*.sln
+/*.slnx
+/*.vcxproj*
+/DartConfiguration.tcl
+
+# Compiler and linker output
+*.obj
+*.o
+*.lib
+*.a
+*.exp
+*.ilk
+*.idb
+*.pch
+*.pdb
+*.exe
+*.dll
+
+# Visual Studio
+/.vs/
+*.user
+*.suo
+*.VC.db
+*.VC.VC.opendb
+*.opensdf
+*.sdf
+
+# Other IDE and editor files
+/.idea/
+*.swp
+*~
+
+# Windows and office temporary files
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+*.tmp
+~$*
