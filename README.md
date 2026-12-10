@@ -11,7 +11,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/platform-Windows%2010%20/%2011-262626?style=flat-square" alt="Platform">
-  <img src="https://img.shields.io/badge/arch-x64-262626?style=flat-square" alt="Architecture">
+  <img src="https://img.shields.io/badge/x64-262626?style=flat-square" alt="x64">
   <img src="https://img.shields.io/badge/C%2B%2B-17-262626?style=flat-square" alt="C++17">
   <img src="https://img.shields.io/badge/build-CMake-262626?style=flat-square" alt="CMake">
   <img src="https://img.shields.io/badge/license-MIT-262626?style=flat-square" alt="License">
