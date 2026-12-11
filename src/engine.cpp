@@ -639,11 +639,33 @@ RecoveryOutcome RestoreThread(HANDLE thread, PCONTEXT saved,
     }
 }
 
-// Walk the target loader's InLoadOrder list cross-process, calling
-// visit(dllBase) per module with bounded iteration. Returns false if the walk
-// could not be performed - never proof of absence. Offsets (x64): PEB.Ldr 0x18;
-// PEB_LDR_DATA.InLoadOrderModuleList 0x10; LDR_DATA_TABLE_ENTRY.DllBase 0x30;
-// InLoadOrderLinks at offset 0, so each link points directly at an entry.
+// Cross-process reader for the target's address space. One definition shared by
+// the loader walk and its visitors, so the NtReadVirtualMemory call and its
+// "read exactly size bytes" check live in a single place.
+struct RemoteReader {
+    nt::Api* api = nullptr;
+    HANDLE process = nullptr;
+    bool operator()(ULONGLONG address, void* out, SIZE_T size) const {
+        SIZE_T got = 0;
+        return nt::Ok(api->NtReadVirtualMemory(
+                   process, reinterpret_cast<void*>(address), out, size,
+                   &got)) &&
+               got == size;
+    }
+};
+
+// Walk the target loader's InLoadOrder list cross-process, once. For each module
+// it calls
+//   visit(ULONGLONG dllBase, ULONGLONG entry, const RemoteReader& read) -> bool
+// and stops early if the visitor returns false (e.g. on a match). `entry` is the
+// LDR_DATA_TABLE_ENTRY address, so a visitor can read further fields (such as
+// BaseDllName) through `read`. Iteration is bounded. Returns false only if the
+// walk itself could not be performed - never proof of absence. Offsets (x64):
+// PEB.Ldr 0x18; PEB_LDR_DATA.InLoadOrderModuleList 0x10;
+// LDR_DATA_TABLE_ENTRY.DllBase 0x30; InLoadOrderLinks at offset 0, so each link
+// points directly at an entry. This is the only place these offsets and this
+// traversal exist; the name search, the base snapshot and the handle check are
+// all visitors over it.
 template <typename Visit>
 bool WalkLoaderModules(HANDLE process, Visit&& visit) {
     nt::Api& api = nt::GetApi();
@@ -652,17 +674,13 @@ bool WalkLoaderModules(HANDLE process, Visit&& visit) {
 
     nt::ProcessBasicInformation pbi{};
     ULONG returned = 0;
-    const nt::Status query = api.NtQueryInformationProcess(
-        process, nt::kProcessBasicInformation, &pbi, sizeof(pbi), &returned);
-    if (!nt::Ok(query) || !pbi.PebBaseAddress)
+    if (!nt::Ok(api.NtQueryInformationProcess(process,
+                                              nt::kProcessBasicInformation, &pbi,
+                                              sizeof(pbi), &returned)) ||
+        !pbi.PebBaseAddress)
         return false;
 
-    auto readRemote = [&](ULONGLONG address, void* out, SIZE_T size) -> bool {
-        SIZE_T got = 0;
-        const nt::Status status = api.NtReadVirtualMemory(
-            process, reinterpret_cast<void*>(address), out, size, &got);
-        return nt::Ok(status) && got == size;
-    };
+    const RemoteReader read{&api, process};
 
     constexpr ULONGLONG kPebLdrOffset = 0x18;
     constexpr ULONGLONG kInLoadOrderListOffset = 0x10;
@@ -670,24 +688,24 @@ bool WalkLoaderModules(HANDLE process, Visit&& visit) {
     constexpr int kMaxModules = 4096;
 
     ULONGLONG ldr = 0;
-    if (!readRemote(reinterpret_cast<ULONGLONG>(pbi.PebBaseAddress) +
-                        kPebLdrOffset,
-                    &ldr, sizeof(ldr)) ||
+    if (!read(reinterpret_cast<ULONGLONG>(pbi.PebBaseAddress) + kPebLdrOffset,
+              &ldr, sizeof(ldr)) ||
         !ldr)
         return false;
 
     const ULONGLONG listHead = ldr + kInLoadOrderListOffset;
     ULONGLONG link = 0;
-    if (!readRemote(listHead, &link, sizeof(link)) || !link)
+    if (!read(listHead, &link, sizeof(link)) || !link)
         return false;
 
     for (int i = 0; i < kMaxModules && link && link != listHead; ++i) {
         ULONGLONG dllBase = 0;
-        if (!readRemote(link + kDllBaseOffset, &dllBase, sizeof(dllBase)))
+        if (!read(link + kDllBaseOffset, &dllBase, sizeof(dllBase)))
             return false;
-        visit(dllBase);
+        if (!visit(dllBase, link, read))
+            return true;  // visitor asked to stop; the walk itself succeeded
         ULONGLONG next = 0;
-        if (!readRemote(link, &next, sizeof(next)))
+        if (!read(link, &next, sizeof(next)))
             return false;
         link = next;
     }
@@ -701,7 +719,11 @@ bool WalkLoaderModules(HANDLE process, Visit&& visit) {
 VerifyStatus VerifyModuleListed(HANDLE process, ULONGLONG moduleBase) {
     bool found = false;
     const bool walked = WalkLoaderModules(
-        process, [&](ULONGLONG base) { found = found || base == moduleBase; });
+        process, [&](ULONGLONG base, ULONGLONG, const RemoteReader&) -> bool {
+            if (base == moduleBase)
+                found = true;
+            return true;  // keep walking
+        });
     if (!walked)
         return VerifyStatus::Unverified;
     return found ? VerifyStatus::Verified : VerifyStatus::NotPresent;
@@ -712,38 +734,21 @@ VerifyStatus VerifyModuleListed(HANDLE process, ULONGLONG moduleBase) {
 // actually caused to load. Returns false if the list could not be enumerated.
 bool SnapshotLoadedBases(HANDLE process, std::vector<ULONGLONG>* bases) {
     return WalkLoaderModules(
-        process, [&](ULONGLONG base) { bases->push_back(base); });
+        process, [&](ULONGLONG base, ULONGLONG, const RemoteReader&) -> bool {
+            bases->push_back(base);
+            return true;
+        });
 }
 
-// Find a loaded module by BaseDllName (case-insensitive); the APC path has no
-// handle to check, so it recognises its module by name. Returns false if the
-// list could not be walked; on success *outBase is the match, or 0 if absent.
-// Offset (x64): LDR_DATA_TABLE_ENTRY.BaseDllName (UNICODE_STRING) at 0x58, so
-// Length at 0x58 and Buffer at 0x60.
+// Find a loaded module by BaseDllName (case-insensitive); the APC and thread
+// paths have no handle to check, so they recognise their module by name.
+// Returns false if the list could not be walked; on success *outBase is the
+// match, or 0 if absent. Offset (x64): LDR_DATA_TABLE_ENTRY.BaseDllName
+// (UNICODE_STRING) at 0x58, so Length at 0x58 and Buffer at 0x60.
 bool FindModuleByName(HANDLE process, const std::wstring& filename,
                       ULONGLONG* outBase) {
     if (outBase)
         *outBase = 0;
-
-    nt::Api& api = nt::GetApi();
-    if (!api.NtQueryInformationProcess)
-        return false;
-
-    nt::ProcessBasicInformation pbi{};
-    ULONG returned = 0;
-    if (!nt::Ok(api.NtQueryInformationProcess(process,
-                                              nt::kProcessBasicInformation, &pbi,
-                                              sizeof(pbi), &returned)) ||
-        !pbi.PebBaseAddress)
-        return false;
-
-    auto readRemote = [&](ULONGLONG address, void* out, SIZE_T size) -> bool {
-        SIZE_T got = 0;
-        return nt::Ok(api.NtReadVirtualMemory(
-                   process, reinterpret_cast<void*>(address), out, size,
-                   &got)) &&
-               got == size;
-    };
 
     auto iequals = [](const std::wstring& a, const std::wstring& b) {
         if (a.size() != b.size())
@@ -755,53 +760,36 @@ bool FindModuleByName(HANDLE process, const std::wstring& filename,
         return true;
     };
 
-    constexpr ULONGLONG kPebLdrOffset = 0x18;
-    constexpr ULONGLONG kInLoadOrderListOffset = 0x10;
-    constexpr ULONGLONG kDllBaseOffset = 0x30;
     constexpr ULONGLONG kBaseDllNameOffset = 0x58;
-    constexpr int kMaxModules = 4096;
-
-    ULONGLONG ldr = 0;
-    if (!readRemote(reinterpret_cast<ULONGLONG>(pbi.PebBaseAddress) +
-                        kPebLdrOffset,
-                    &ldr, sizeof(ldr)) ||
-        !ldr)
-        return false;
-
-    const ULONGLONG listHead = ldr + kInLoadOrderListOffset;
-    ULONGLONG link = 0;
-    if (!readRemote(listHead, &link, sizeof(link)) || !link)
-        return false;
-
-    for (int i = 0; i < kMaxModules && link && link != listHead; ++i) {
-        ULONGLONG dllBase = 0;
-        USHORT nameLength = 0;
-        ULONGLONG nameBuffer = 0;
-        if (!readRemote(link + kDllBaseOffset, &dllBase, sizeof(dllBase)) ||
-            !readRemote(link + kBaseDllNameOffset, &nameLength,
-                        sizeof(nameLength)) ||
-            !readRemote(link + kBaseDllNameOffset + 0x8, &nameBuffer,
-                        sizeof(nameBuffer)))
-            return false;
-
-        if (nameBuffer != 0 && nameLength != 0 &&
-            nameLength <= 2 * (MAX_PATH + 1)) {
-            std::wstring name(nameLength / sizeof(wchar_t), L'\0');
-            if (readRemote(nameBuffer, name.data(), nameLength) &&
-                iequals(name, filename)) {
-                if (outBase)
-                    *outBase = dllBase;
-                return true;
+    bool readFailed = false;
+    const bool walked = WalkLoaderModules(
+        process,
+        [&](ULONGLONG base, ULONGLONG entry, const RemoteReader& read) -> bool {
+            USHORT nameLength = 0;
+            ULONGLONG nameBuffer = 0;
+            if (!read(entry + kBaseDllNameOffset, &nameLength,
+                      sizeof(nameLength)) ||
+                !read(entry + kBaseDllNameOffset + 0x8, &nameBuffer,
+                      sizeof(nameBuffer))) {
+                readFailed = true;
+                return false;  // stop; treated as a walk failure below
             }
-        }
+            if (nameBuffer != 0 && nameLength != 0 &&
+                nameLength <= 2 * (MAX_PATH + 1)) {
+                std::wstring name(nameLength / sizeof(wchar_t), L'\0');
+                if (read(nameBuffer, name.data(), nameLength) &&
+                    iequals(name, filename)) {
+                    if (outBase)
+                        *outBase = base;
+                    return false;  // stop; match found
+                }
+            }
+            return true;  // keep walking
+        });
 
-        ULONGLONG next = 0;
-        if (!readRemote(link, &next, sizeof(next)))
-            return false;
-        link = next;
-    }
-
-    return true;  // walk completed; *outBase stays 0 when no match was found
+    // A name-field read failure is reported as "could not walk", matching the
+    // original behaviour; *outBase stays 0 when the walk completed with no match.
+    return walked && !readFailed;
 }
 
 }  // namespace
