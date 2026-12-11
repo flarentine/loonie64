@@ -710,13 +710,9 @@ int wmain(int argc, wchar_t** argv) {
     loonie::InjectResult result;
     if (options.method == loonie::InjectMethod::Auto) {
         result = runMethod(loonie::InjectMethod::CreateThread);
-        // Fall back to hijacking only when a remote thread could not be created
-        // at all (NtCreateThreadEx blocked or unavailable). Every other outcome
-        // is terminal and kept - a load, an already-present module, a bad
-        // target/arch/input, and, crucially, a thread that ran but whose
-        // LoadLibraryW genuinely failed (missing dependency or bad image), which
-        // hijacking would only repeat with the same result while needlessly
-        // disturbing a live thread.
+        // Only fall back when the thread could not be created. A thread that ran
+        // but whose LoadLibraryW failed is terminal: hijacking would hit the same
+        // bad image and disturb a live thread for nothing.
         if (result.remoteThreadBlocked) {
             ui::Line(L"  " +
                      ui::Paint(ui::kDim,

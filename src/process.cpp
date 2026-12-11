@@ -1,6 +1,7 @@
 // process.cpp - bounded process/thread enumeration and identity checks.
 #include "process.h"
 
+#include "bounds.h"
 #include "nt_api.h"
 
 #include <cstddef>
@@ -13,10 +14,6 @@ namespace loonie {
 namespace {
 
 constexpr ULONG kMaxProcessTableBytes = 256u * 1024u * 1024u;
-
-bool Within(std::size_t offset, std::size_t length, std::size_t size) {
-    return offset <= size && length <= size - offset;
-}
 
 bool ReadProcessTable(std::vector<unsigned char>* buffer, std::wstring* error) {
     nt::Api& api = nt::GetApi();
@@ -130,6 +127,26 @@ bool ValidateEntry(const unsigned char* table, std::size_t tableSize,
     return true;
 }
 
+// Walk the table entry by entry, validating each before handing it to visit.
+// visit returns false to stop early. The return value is false only when an
+// entry fails validation (*error set); reaching the end or stopping early is a
+// successful walk - the caller decides what an early stop or a full pass means.
+template <typename Visit>
+bool ForEachProcessEntry(const unsigned char* data, std::size_t size,
+                         Visit&& visit, std::wstring* error) {
+    std::size_t offset = 0;
+    for (;;) {
+        Entry entry;
+        if (!ValidateEntry(data, size, offset, &entry, error))
+            return false;
+        if (!visit(entry))
+            return true;
+        if (entry.info->NextEntryOffset == 0)
+            return true;
+        offset += entry.info->NextEntryOffset;
+    }
+}
+
 bool CopyImageName(const unsigned char* table, std::size_t tableSize,
                    const nt::ProcessInformation& info, std::wstring* name,
                    std::wstring* error) {
@@ -205,23 +222,22 @@ bool ParseProcessTable(const unsigned char* data, std::size_t size,
         return false;
     }
 
-    std::size_t offset = 0;
-    for (;;) {
-        Entry entry;
-        if (!ValidateEntry(data, size, offset, &entry, error))
-            return false;
-
-        ProcessInfo process;
-        FillProcessInfo(*entry.info, &process);
-        if (!CopyImageName(data, size, *entry.info, &process.imageName, error))
-            return false;
-
-        processes->push_back(std::move(process));
-        if (entry.info->NextEntryOffset == 0)
-            break;
-        offset += entry.info->NextEntryOffset;
-    }
-    return true;
+    bool copyFailed = false;
+    const bool walked = ForEachProcessEntry(
+        data, size,
+        [&](const Entry& entry) {
+            ProcessInfo process;
+            FillProcessInfo(*entry.info, &process);
+            if (!CopyImageName(data, size, *entry.info, &process.imageName,
+                               error)) {
+                copyFailed = true;
+                return false;
+            }
+            processes->push_back(std::move(process));
+            return true;
+        },
+        error);
+    return walked && !copyFailed;
 }
 
 bool QueryProcesses(std::vector<ProcessInfo>* processes, std::wstring* error) {
@@ -248,39 +264,39 @@ bool ParseThreadsForPid(const unsigned char* data, std::size_t size, DWORD pid,
         return false;
     }
 
-    std::size_t offset = 0;
-    for (;;) {
-        Entry entry;
-        if (!ValidateEntry(data, size, offset, &entry, error))
-            return false;
+    bool found = false;
+    const bool walked = ForEachProcessEntry(
+        data, size,
+        [&](const Entry& entry) {
+            const DWORD entryPid = static_cast<DWORD>(
+                reinterpret_cast<ULONG_PTR>(entry.info->UniqueProcessId));
+            if (entryPid != pid)
+                return true;
 
-        const DWORD entryPid = static_cast<DWORD>(
-            reinterpret_cast<ULONG_PTR>(entry.info->UniqueProcessId));
-        if (entryPid == pid) {
             const auto* list = entry.info->Threads;
             for (ULONG i = 0; i < entry.info->NumberOfThreads; ++i) {
                 const DWORD tid = static_cast<DWORD>(
                     reinterpret_cast<ULONG_PTR>(list[i].Client.UniqueThread));
-                if (tid != 0) {
-                    ThreadInfo thread{tid, list[i].State, list[i].WaitReason};
-                    if (list[i].CreateTime.QuadPart > 0)
-                        thread.creationTime =
-                            static_cast<ULONGLONG>(
-                                list[i].CreateTime.QuadPart);
-                    threads->push_back(thread);
-                }
+                if (tid == 0)
+                    continue;
+                ThreadInfo thread{tid, list[i].State, list[i].WaitReason};
+                if (list[i].CreateTime.QuadPart > 0)
+                    thread.creationTime =
+                        static_cast<ULONGLONG>(list[i].CreateTime.QuadPart);
+                threads->push_back(thread);
             }
-            return true;
-        }
-
-        if (entry.info->NextEntryOffset == 0)
-            break;
-        offset += entry.info->NextEntryOffset;
+            found = true;
+            return false;
+        },
+        error);
+    if (!walked)
+        return false;
+    if (!found) {
+        if (error)
+            *error = L"process disappeared while enumerating threads";
+        return false;
     }
-
-    if (error)
-        *error = L"process disappeared while enumerating threads";
-    return false;
+    return true;
 }
 
 bool QueryThreads(DWORD pid, std::vector<ThreadInfo>* threads,

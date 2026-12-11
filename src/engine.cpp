@@ -34,11 +34,9 @@ constexpr DWORD kThreadAccess = THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT |
                                 SYNCHRONIZE;
 
 constexpr SIZE_T kCodeSize = 0x1000;
-// Private stack for the hijacked thread's LoadLibraryW/DllMain call chain.
-// Sized to a full 1 MiB - the default thread stack reserve on Windows - so a
-// DllMain that does real work does not overflow this fixed region (it has no
-// guard page to grow into, unlike a real thread stack, so an overflow would
-// corrupt adjacent memory and crash the target rather than grow).
+// Private stack for the hijacked thread's LoadLibraryW/DllMain chain. There is
+// no guard page to grow into, so a too-small region overflows into neighbouring
+// memory and crashes the target; 1 MiB matches the default stack reserve.
 constexpr SIZE_T kStackSize = 0x100000;
 // done flag (DWORD) at +0, module handle (ULONGLONG) at +8, GetLastError
 // (DWORD) at +16; 32 bytes keeps the following stack region 16-byte aligned.
@@ -242,6 +240,47 @@ nt::Status Allocate(HANDLE process, SIZE_T size, ULONG protect, void** out) {
         return nt::kStatusUnsuccessful;
     *out = base;
     return status;
+}
+
+// kernel32 keeps the same base across every process in the session, so an
+// export resolved here points at the same code in the target.
+ULONGLONG ResolveKernel32Export(const char* name) {
+    HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+    return kernel32 ? reinterpret_cast<ULONGLONG>(GetProcAddress(kernel32, name))
+                    : 0;
+}
+
+std::wstring FileNameOf(const std::wstring& path) {
+    const size_t slash = path.find_last_of(L"\\/");
+    return slash == std::wstring::npos ? path : path.substr(slash + 1);
+}
+
+enum class StageResult { Ok, AllocFailed, WriteFailed };
+
+// Place the payload path in a fresh read/write page in the target. *remote is
+// set to the allocation even when the write fails, so the caller can still free
+// or account for it.
+StageResult StagePayloadPath(HANDLE process, const std::wstring& path,
+                             void** remote, nt::Status* status) {
+    const SIZE_T bytes = (path.size() + 1) * sizeof(wchar_t);
+    *remote = nullptr;
+    *status = Allocate(process, bytes, PAGE_READWRITE, remote);
+    if (!nt::Ok(*status) || !*remote)
+        return StageResult::AllocFailed;
+
+    SIZE_T written = 0;
+    *status = nt::GetApi().NtWriteVirtualMemory(process, *remote, path.c_str(),
+                                                bytes, &written);
+    if (!nt::Ok(*status) || written != bytes)
+        return StageResult::WriteFailed;
+    return StageResult::Ok;
+}
+
+std::wstring StagePathError(StageResult result, nt::Status status) {
+    if (result == StageResult::AllocFailed)
+        return L"remote allocation failed (" + nt::FormatStatus(status) +
+               L"); the target may be elevated, protected or exiting";
+    return L"path write failed (" + nt::FormatStatus(status) + L")";
 }
 
 // Owns the two remote regions. Cleanup is explicit so its outcome can be
@@ -502,27 +541,17 @@ bool CaptureThreadContext(HANDLE thread, ThreadContext* out) {
     return true;
 }
 
-// Restore the saved context and verify departure. suspendedByUs is true when a
-// previous NtSuspendThread was not balanced by a resume. `saved` points into a
-// ThreadContext buffer and is written back verbatim: when the capture was
-// extended its ContextFlags carry CONTEXT_XSTATE, so AVX/AVX-512 state is
-// restored too; otherwise it is a plain CONTEXT_FULL restore (see
-// CaptureThreadContext). It must not be copied by value - that would drop the
-// linked XSAVE area.
+// Restore the saved context and verify departure. suspendedByUs is true when an
+// earlier NtSuspendThread has not yet been balanced by a resume. `saved` points
+// into a ThreadContext buffer and is written back verbatim, so an extended
+// capture (ContextFlags carrying CONTEXT_XSTATE) restores AVX/AVX-512 state too;
+// it must not be copied by value, which would drop the linked XSAVE area.
 //
-// Safety invariant: the saved context is written back ONLY while the thread's
-// Rip is inside the stub (code region) - that is, LoadLibraryW has already
-// returned and the thread is between the stub's stores and its park loop, with
-// the loader lock released. If the thread is anywhere else it is still inside a
-// call we initiated (most importantly LoadLibraryW under the loader lock), and
-// forcing its context back would abandon an in-progress loader operation,
-// leaving the loader lock held by a thread no longer in the loader - a reliable
-// way to deadlock or crash the target. In that case we do NOT touch the
-// context: we wait up to timeoutMs for the thread to reach the stub on its own
-// (a slow load may still finish), and if it never does we leave it running
-// untouched and report the recovery unconfirmed, keeping the remote pages
-// mapped. Losing one borrowed thread to the stub's park is far less damaging
-// than corrupting the target's loader state.
+// The context goes back only once Rip is inside the stub - LoadLibraryW has
+// returned and the loader lock is released. Forcing it back any earlier abandons
+// an in-flight loader call and strands the lock, which deadlocks or crashes the
+// target. So if the thread is elsewhere we wait up to timeoutMs for it to reach
+// the stub, and failing that leave it running and report recovery unconfirmed.
 RecoveryOutcome RestoreThread(HANDLE thread, PCONTEXT saved,
                               const Region& code, const Region& data,
                               DWORD timeoutMs, bool suspendedByUs) {
@@ -639,9 +668,8 @@ RecoveryOutcome RestoreThread(HANDLE thread, PCONTEXT saved,
     }
 }
 
-// Cross-process reader for the target's address space. One definition shared by
-// the loader walk and its visitors, so the NtReadVirtualMemory call and its
-// "read exactly size bytes" check live in a single place.
+// Reads from the target's address space, failing unless all `size` bytes come
+// back. Shared by the loader walk and its visitors.
 struct RemoteReader {
     nt::Api* api = nullptr;
     HANDLE process = nullptr;
@@ -654,18 +682,14 @@ struct RemoteReader {
     }
 };
 
-// Walk the target loader's InLoadOrder list cross-process, once. For each module
-// it calls
-//   visit(ULONGLONG dllBase, ULONGLONG entry, const RemoteReader& read) -> bool
-// and stops early if the visitor returns false (e.g. on a match). `entry` is the
-// LDR_DATA_TABLE_ENTRY address, so a visitor can read further fields (such as
-// BaseDllName) through `read`. Iteration is bounded. Returns false only if the
-// walk itself could not be performed - never proof of absence. Offsets (x64):
-// PEB.Ldr 0x18; PEB_LDR_DATA.InLoadOrderModuleList 0x10;
-// LDR_DATA_TABLE_ENTRY.DllBase 0x30; InLoadOrderLinks at offset 0, so each link
-// points directly at an entry. This is the only place these offsets and this
-// traversal exist; the name search, the base snapshot and the handle check are
-// all visitors over it.
+// The one cross-process walk of the target's InLoadOrder list; the name search,
+// base snapshot and handle check are all visitors over it. For each module it
+// calls visit(dllBase, entry, read) and stops early when the visitor returns
+// false. `entry` is the LDR_DATA_TABLE_ENTRY, so a visitor can read fields like
+// BaseDllName through `read`. Bounded; returns false only if the walk could not
+// run - never proof of absence. Offsets (x64): PEB.Ldr 0x18;
+// InLoadOrderModuleList 0x10; DllBase 0x30; InLoadOrderLinks at 0, so each link
+// is itself an entry.
 template <typename Visit>
 bool WalkLoaderModules(HANDLE process, Visit&& visit) {
     nt::Api& api = nt::GetApi();
@@ -787,9 +811,24 @@ bool FindModuleByName(HANDLE process, const std::wstring& filename,
             return true;  // keep walking
         });
 
-    // A name-field read failure is reported as "could not walk", matching the
-    // original behaviour; *outBase stays 0 when the walk completed with no match.
+    // A name-field read failure counts as "could not walk"; *outBase stays 0
+    // when the walk completed without a match.
     return walked && !readFailed;
+}
+
+// The APC and thread paths both short-circuit when the module is already in the
+// target. Fill result with the already-present shape and report whether it was.
+bool ModuleAlreadyPresent(HANDLE process, const std::wstring& filename,
+                          InjectResult* result) {
+    ULONGLONG base = 0;
+    if (!FindModuleByName(process, filename, &base) || base == 0)
+        return false;
+    result->moduleLoaded = true;
+    result->moduleBase = static_cast<std::uintptr_t>(base);
+    result->verification = VerifyStatus::AlreadyPresent;
+    result->recovery = RecoveryStatus::NotApplicable;
+    result->cleanup = CleanupStatus::NotRequired;
+    return true;
 }
 
 }  // namespace
@@ -929,22 +968,10 @@ InjectResult InjectHijack(const ProcessInfo& target,
     const bool preloadKnown =
         SnapshotLoadedBases(process.value, &preloadedBases);
 
-    // Stage 3: resolve the loader and prepare remote resources. kernel32 shares
-    // its base across the session, so an address resolved here is valid in the
-    // target - the stub's load-bearing assumption.
-    HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
-    const ULONGLONG loadLibrary =
-        kernel32 ? reinterpret_cast<ULONGLONG>(
-                       GetProcAddress(kernel32, "LoadLibraryW"))
-                 : 0;
-    const ULONGLONG getLastError =
-        kernel32 ? reinterpret_cast<ULONGLONG>(
-                       GetProcAddress(kernel32, "GetLastError"))
-                 : 0;
-    const ULONGLONG setEvent =
-        kernel32 ? reinterpret_cast<ULONGLONG>(
-                       GetProcAddress(kernel32, "SetEvent"))
-                 : 0;
+    // Stage 3: resolve the stub's imports and prepare remote resources.
+    const ULONGLONG loadLibrary = ResolveKernel32Export("LoadLibraryW");
+    const ULONGLONG getLastError = ResolveKernel32Export("GetLastError");
+    const ULONGLONG setEvent = ResolveKernel32Export("SetEvent");
     if (!loadLibrary || !getLastError || !setEvent) {
         return finish(ResultStatus::OperationFailed,
                       L"could not resolve kernel32 LoadLibraryW/GetLastError/"
@@ -1268,7 +1295,7 @@ InjectResult InjectHijack(const ProcessInfo& target,
             return WaitForMultipleObjects(3, waitHandles, FALSE,
                                           static_cast<DWORD>(remain));
         };
-        auto classify = [&](DWORD waited) {
+        auto recordWait = [&](DWORD waited) {
             if (waited == WAIT_OBJECT_0)
                 doneKnown = true;
             else if (waited == WAIT_OBJECT_0 + 1)
@@ -1280,20 +1307,15 @@ InjectResult InjectHijack(const ProcessInfo& target,
                             std::to_wstring(GetLastError()) + L")";
         };
 
-        // Two-phase wait. A thread that actually began running the stub has its
-        // Rip leave the stub entry within a few scheduler quanta; a thread that
-        // was blocked in a kernel wait when it was hijacked never runs the
-        // redirected context at all (the pending wait holds its user Rip at the
-        // entry). So probe briefly first: if the thread has not started, restore
-        // it and try the next candidate rather than spend the whole budget on a
-        // thread that will never run. Only a thread that has demonstrably
-        // started gets the remaining budget committed, so a slow load is still
-        // not abandoned early. This is what lets the hijack find a runnable
-        // thread instead of hanging on the first wait-blocked one it picks.
+        // A thread blocked in a kernel wait when it was hijacked never runs the
+        // redirected context - its pending wait pins Rip at the stub entry. So
+        // probe briefly; if Rip has not moved, restore the thread and try the
+        // next candidate instead of burning the whole budget. Only a thread that
+        // has started gets the remaining time, so a slow load is not dropped.
         constexpr ULONGLONG kLivenessProbeMs = 300;
         const ULONGLONG probeDeadline =
             (std::min)(overallDeadline, GetTickCount64() + kLivenessProbeMs);
-        classify(waitUntil(probeDeadline));
+        recordWait(waitUntil(probeDeadline));
 
         bool tryNextCandidate = false;
         if (!doneKnown && !targetExited && !threadExited && waitError.empty()) {
@@ -1309,7 +1331,7 @@ InjectResult InjectHijack(const ProcessInfo& target,
                 } else if (gotCtx && probe.Rip != 0 && probe.Rip != codeBase) {
                     // Executing the stub: commit the remaining budget to it.
                     api.NtResumeThread(thread.value, nullptr);
-                    classify(waitUntil(overallDeadline));
+                    recordWait(waitUntil(overallDeadline));
                 } else {
                     // Never scheduled our code (a wait-blocked thread). Restore
                     // it - it is suspended by us now - and move to the next
@@ -1335,7 +1357,7 @@ InjectResult InjectHijack(const ProcessInfo& target,
                 }
             } else {
                 // Could not suspend to probe; commit the budget as before.
-                classify(waitUntil(overallDeadline));
+                recordWait(waitUntil(overallDeadline));
             }
         }
 
@@ -1530,11 +1552,7 @@ InjectResult InjectApc(const ProcessInfo& target,
         !pre.ok)
         return finish(pre.status, pre.message);
 
-    // The module's base name as the target loader will list it.
-    std::wstring filename = dllPath;
-    const size_t slash = filename.find_last_of(L"\\/");
-    if (slash != std::wstring::npos)
-        filename = filename.substr(slash + 1);
+    const std::wstring filename = FileNameOf(dllPath);
     if (filename.empty())
         return finish(ResultStatus::InvalidInput,
                       L"payload path has no file name");
@@ -1545,50 +1563,28 @@ InjectResult InjectApc(const ProcessInfo& target,
         !opened.ok)
         return finish(opened.status, opened.message);
 
-    // If the module is already loaded there is nothing to do: report it rather
-    // than queue a redundant APC and leak a page.
+    // Already loaded? Then there is nothing to do, and no page to leak.
     report(Stage::Prepare, true, L"");
-    ULONGLONG existing = 0;
-    if (FindModuleByName(process.value, filename, &existing) && existing != 0) {
-        result.moduleLoaded = true;
-        result.moduleBase = static_cast<std::uintptr_t>(existing);
-        result.verification = VerifyStatus::AlreadyPresent;
-        result.recovery = RecoveryStatus::NotApplicable;
-        result.cleanup = CleanupStatus::NotRequired;
+    if (ModuleAlreadyPresent(process.value, filename, &result)) {
         report(Stage::Prepare, false, L"already loaded");
         return finish(ResultStatus::Success,
                       L"module was already loaded in pid " +
                           std::to_wstring(result.pid) + L"; no APC was queued");
     }
 
-    // Resolve LoadLibraryW; kernel32 shares its base across the session, so the
-    // address is valid in the target. QueueUserAPC delivers its ULONG_PTR
-    // argument in rcx, exactly where LoadLibraryW expects the path pointer.
-    HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
-    const ULONGLONG loadLibrary =
-        kernel32 ? reinterpret_cast<ULONGLONG>(
-                       GetProcAddress(kernel32, "LoadLibraryW"))
-                 : 0;
+    // QueueUserAPC hands its ULONG_PTR argument to the callback in rcx, exactly
+    // where LoadLibraryW wants the path pointer, so no stub is needed.
+    const ULONGLONG loadLibrary = ResolveKernel32Export("LoadLibraryW");
     if (!loadLibrary)
         return finish(ResultStatus::OperationFailed,
                       L"could not resolve kernel32!LoadLibraryW");
 
-    const SIZE_T pathBytes = (dllPath.size() + 1) * sizeof(wchar_t);
-    const nt::Status allocStatus =
-        Allocate(process.value, pathBytes, PAGE_READWRITE, &pathRegion);
-    if (!nt::Ok(allocStatus) || !pathRegion)
+    nt::Status stage = 0;
+    const StageResult staged =
+        StagePayloadPath(process.value, dllPath, &pathRegion, &stage);
+    if (staged != StageResult::Ok)
         return finish(ResultStatus::OperationFailed,
-                      L"remote allocation failed (" +
-                          nt::FormatStatus(allocStatus) +
-                          L"); the target may be elevated, protected or "
-                          L"exiting");
-    SIZE_T written = 0;
-    const nt::Status writeStatus = api.NtWriteVirtualMemory(
-        process.value, pathRegion, dllPath.c_str(), pathBytes, &written);
-    if (!nt::Ok(writeStatus) || written != pathBytes)
-        return finish(ResultStatus::OperationFailed,
-                      L"path write failed (" + nt::FormatStatus(writeStatus) +
-                          L")");
+                      StagePathError(staged, stage));
     report(Stage::Prepare, false, L"path staged");
 
     // Stage 3: queue the APC onto every usable thread. Any one that next enters
@@ -1722,10 +1718,7 @@ InjectResult InjectCreateThread(const ProcessInfo& target,
         !pre.ok)
         return finish(pre.status, pre.message);
 
-    std::wstring filename = dllPath;
-    const size_t slash = filename.find_last_of(L"\\/");
-    if (slash != std::wstring::npos)
-        filename = filename.substr(slash + 1);
+    const std::wstring filename = FileNameOf(dllPath);
     if (filename.empty())
         return finish(ResultStatus::InvalidInput,
                       L"payload path has no file name");
@@ -1743,15 +1736,9 @@ InjectResult InjectCreateThread(const ProcessInfo& target,
         !opened.ok)
         return finish(opened.status, opened.message);
 
-    // If the module is already loaded there is nothing to do.
+    // Already loaded? Then there is nothing to do.
     report(Stage::Prepare, true, L"");
-    ULONGLONG existing = 0;
-    if (FindModuleByName(process.value, filename, &existing) && existing != 0) {
-        result.moduleLoaded = true;
-        result.moduleBase = static_cast<std::uintptr_t>(existing);
-        result.verification = VerifyStatus::AlreadyPresent;
-        result.recovery = RecoveryStatus::NotApplicable;
-        result.cleanup = CleanupStatus::NotRequired;
+    if (ModuleAlreadyPresent(process.value, filename, &result)) {
         report(Stage::Prepare, false, L"already loaded");
         return finish(ResultStatus::Success,
                       L"module was already loaded in pid " +
@@ -1759,31 +1746,17 @@ InjectResult InjectCreateThread(const ProcessInfo& target,
                           L"; no thread was created");
     }
 
-    HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
-    const ULONGLONG loadLibrary =
-        kernel32 ? reinterpret_cast<ULONGLONG>(
-                       GetProcAddress(kernel32, "LoadLibraryW"))
-                 : 0;
+    const ULONGLONG loadLibrary = ResolveKernel32Export("LoadLibraryW");
     if (!loadLibrary)
         return finish(ResultStatus::OperationFailed,
                       L"could not resolve kernel32!LoadLibraryW");
 
-    const SIZE_T pathBytes = (dllPath.size() + 1) * sizeof(wchar_t);
-    const nt::Status allocStatus =
-        Allocate(process.value, pathBytes, PAGE_READWRITE, &pathRegion);
-    if (!nt::Ok(allocStatus) || !pathRegion)
+    nt::Status stage = 0;
+    const StageResult staged =
+        StagePayloadPath(process.value, dllPath, &pathRegion, &stage);
+    if (staged != StageResult::Ok)
         return finish(ResultStatus::OperationFailed,
-                      L"remote allocation failed (" +
-                          nt::FormatStatus(allocStatus) +
-                          L"); the target may be elevated, protected or "
-                          L"exiting");
-    SIZE_T written = 0;
-    const nt::Status writeStatus = api.NtWriteVirtualMemory(
-        process.value, pathRegion, dllPath.c_str(), pathBytes, &written);
-    if (!nt::Ok(writeStatus) || written != pathBytes)
-        return finish(ResultStatus::OperationFailed,
-                      L"path write failed (" + nt::FormatStatus(writeStatus) +
-                          L")");
+                      StagePathError(staged, stage));
     report(Stage::Prepare, false, L"path staged");
 
     // Stage 3: create a thread that runs LoadLibraryW(path). NtCreateThreadEx

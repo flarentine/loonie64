@@ -14,14 +14,17 @@ deadlocked target stays deadlocked; the timeout does not unwind anything.
 DLLs whose `DllMain` start threads, wait, or call into the shell API are the
 usual cause and are unsafe by nature in any loader-lock context.
 
-When a hijacked thread does not complete within the timeout, Loonie checks
-where the thread actually is before restoring it. If it is parked at the
-stub's final instruction, recovery is reported `confirmed`. If it is still
-inside `LoadLibraryW` (the loader-lock case), restoring its context abandons
-an in-progress loader operation, so recovery is reported `unconfirmed`
-(exit 6), the remote pages are left mapped, and Loonie stops rather than
-hijacking further threads — retrying other threads of a loader-locked target
-only risks disturbing more of it.
+When a hijacked thread does not complete within the timeout, Loonie never
+forces a loader-locked thread back to its saved context: doing so abandons an
+in-progress loader operation and strands the lock, which reliably crashes the
+target. Instead it looks at where the thread is. If it has reached the stub —
+`LoadLibraryW` has returned and the loader lock is released — the context is
+restored and recovery is reported `confirmed`. If it is still inside
+`LoadLibraryW`, Loonie waits up to the recovery timeout for it to reach the
+stub on its own; if it never does, the thread is left running untouched,
+recovery is reported `unconfirmed` (exit 6), the remote pages are left mapped,
+and Loonie stops rather than hijacking further threads — retrying other threads
+of a loader-locked target only risks disturbing more of it.
 
 ## Thread disturbance
 
@@ -68,6 +71,10 @@ latency-sensitive targets. Trade-offs and residual limits:
 - Some hardened or protected targets allow memory operations but block remote
   thread creation (`NtCreateThreadEx` returns access-denied). `--method auto`
   falls back to hijacking in that case; `--method thread` reports the failure.
+  Auto only falls back when the thread could not be created: a thread that ran
+  but whose `LoadLibraryW` failed (a missing dependency or a bad image) is a
+  terminal result, because hijacking would hit the same failure and disturb a
+  live thread for nothing.
 - Creating a remote thread whose start address is `LoadLibraryW` is a common,
   well-known injection signature and is visible to the security software
   described below.
@@ -142,10 +149,12 @@ or reversed by such software. This is expected and not worked around.
 - The recovery-confirmation timeout defaults to 2 seconds and is configurable
   with `--recovery-timeout <ms>` (100–60000). It applies to the hijack method
   only.
-- Only one thread is hijacked at a time. Candidates are tried in sequence
-  until one accepts the hijack; once a thread accepts and is resumed, the rest
-  of the overall timeout is committed to it rather than sliced across the
-  remaining candidates, so a load that is still progressing is not abandoned
-  early.
+- Only one thread is hijacked at a time, and candidates are tried in sequence.
+  A thread that was blocked in a kernel wait when it was hijacked never runs the
+  redirected context, so Loonie probes each candidate briefly and, if it has not
+  started, restores it and moves to the next. The remaining timeout is committed
+  only to a thread that has demonstrably begun running the stub, so a load still
+  in progress is not abandoned early while a stuck candidate no longer swallows
+  the whole budget.
 - The payload must be a native x64 DLL image on disk; scripts, payload
   staging, or other injection methods are out of scope.

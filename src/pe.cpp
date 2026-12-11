@@ -1,6 +1,8 @@
 // pe.cpp - bounded, header-only PE inspection.
 #include "pe.h"
 
+#include "bounds.h"
+
 #include <windows.h>
 
 #include <cstddef>
@@ -14,10 +16,6 @@ namespace {
 
 constexpr std::uint64_t kMaxHeaderImageBytes = 2ull * 1024ull * 1024ull;
 constexpr std::uint32_t kMaxSections = 96;  // Windows loader limit.
-
-bool Within(std::uint64_t offset, std::uint64_t length, std::uint64_t size) {
-    return offset <= size && length <= size - offset;
-}
 
 std::wstring Win32Message(DWORD code) {
     LPWSTR buffer = nullptr;

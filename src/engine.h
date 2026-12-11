@@ -96,10 +96,8 @@ struct InjectResult {
     DWORD tid = 0;
     std::uintptr_t moduleBase = 0;
     bool moduleLoaded = false;
-    // Set only by InjectCreateThread, and only when a remote thread could not
-    // be created at all (NtCreateThreadEx blocked or unavailable). It lets Auto
-    // tell a blocked mechanism apart from a thread that ran and whose load
-    // genuinely failed - the latter must not trigger a pointless hijack retry.
+    // True when the remote thread could not be created at all, so Auto can fall
+    // back to hijacking rather than retry after a thread that ran but failed.
     bool remoteThreadBlocked = false;
     DWORD elapsedMs = 0;
 };
