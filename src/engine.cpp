@@ -35,7 +35,11 @@ constexpr DWORD kThreadAccess = THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT |
 
 constexpr SIZE_T kCodeSize = 0x1000;
 // Private stack for the hijacked thread's LoadLibraryW/DllMain call chain.
-constexpr SIZE_T kStackSize = 0x40000;
+// Sized to a full 1 MiB - the default thread stack reserve on Windows - so a
+// DllMain that does real work does not overflow this fixed region (it has no
+// guard page to grow into, unlike a real thread stack, so an overflow would
+// corrupt adjacent memory and crash the target rather than grow).
+constexpr SIZE_T kStackSize = 0x100000;
 // done flag (DWORD) at +0, module handle (ULONGLONG) at +8, GetLastError
 // (DWORD) at +16; 32 bytes keeps the following stack region 16-byte aligned.
 constexpr SIZE_T kControlSize = 32;
@@ -505,6 +509,20 @@ bool CaptureThreadContext(HANDLE thread, ThreadContext* out) {
 // restored too; otherwise it is a plain CONTEXT_FULL restore (see
 // CaptureThreadContext). It must not be copied by value - that would drop the
 // linked XSAVE area.
+//
+// Safety invariant: the saved context is written back ONLY while the thread's
+// Rip is inside the stub (code region) - that is, LoadLibraryW has already
+// returned and the thread is between the stub's stores and its park loop, with
+// the loader lock released. If the thread is anywhere else it is still inside a
+// call we initiated (most importantly LoadLibraryW under the loader lock), and
+// forcing its context back would abandon an in-progress loader operation,
+// leaving the loader lock held by a thread no longer in the loader - a reliable
+// way to deadlock or crash the target. In that case we do NOT touch the
+// context: we wait up to timeoutMs for the thread to reach the stub on its own
+// (a slow load may still finish), and if it never does we leave it running
+// untouched and report the recovery unconfirmed, keeping the remote pages
+// mapped. Losing one borrowed thread to the stub's park is far less damaging
+// than corrupting the target's loader state.
 RecoveryOutcome RestoreThread(HANDLE thread, PCONTEXT saved,
                               const Region& code, const Region& data,
                               DWORD timeoutMs, bool suspendedByUs) {
@@ -518,9 +536,29 @@ RecoveryOutcome RestoreThread(HANDLE thread, PCONTEXT saved,
         return {RecoveryStatus::Unconfirmed, exitError};
 
     bool suspended = suspendedByUs;
-    if (!suspended) {
+    auto ensureSuspended = [&]() -> nt::Status {
+        if (suspended)
+            return 0;
         ULONG previous = 0;
-        const nt::Status suspend = api.NtSuspendThread(thread, &previous);
+        const nt::Status status = api.NtSuspendThread(thread, &previous);
+        if (nt::Ok(status))
+            suspended = true;
+        return status;
+    };
+    auto resumeIfSuspended = [&]() {
+        if (suspended) {
+            api.NtResumeThread(thread, nullptr);
+            suspended = false;
+        }
+    };
+
+    // Wait for the thread to reach the stub (Rip in the code region) before
+    // touching its context. While it is not there it is still inside the call
+    // we initiated, so we let it keep running toward the stub rather than
+    // clobber it. Give up after timeoutMs without ever forcing the context.
+    const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+    for (;;) {
+        const nt::Status suspend = ensureSuspended();
         if (!nt::Ok(suspend)) {
             if (QueryExitState(thread, nullptr) == ExitState::Exited)
                 return {RecoveryStatus::NotApplicable, L"thread exited"};
@@ -528,27 +566,38 @@ RecoveryOutcome RestoreThread(HANDLE thread, PCONTEXT saved,
                     L"NtSuspendThread failed (" + nt::FormatStatus(suspend) +
                         L")"};
         }
-        suspended = true;
-    }
 
-    // Read where the thread actually is before overwriting its context. Rip
-    // inside the stub means it is parked at the final jmp, so the restore is
-    // clean. Anywhere else means it is still in a call we initiated (most
-    // importantly LoadLibraryW under the loader lock); we force the context
-    // back anyway, but that recovery cannot honestly be called confirmed - the
-    // forced context makes the post-restore departure check pass either way.
-    bool parkedInStub = false;
-    {
         CONTEXT current{};
         current.ContextFlags = CONTEXT_CONTROL;
-        if (nt::Ok(api.NtGetContextThread(thread, &current)) &&
-            current.Rip != 0) {
-            parkedInStub = code.Contains(current.Rip);
+        const nt::Status got = api.NtGetContextThread(thread, &current);
+        if (!nt::Ok(got)) {
+            if (QueryExitState(thread, nullptr) == ExitState::Exited)
+                return {RecoveryStatus::NotApplicable, L"thread exited"};
+            resumeIfSuspended();
+            return {RecoveryStatus::Unconfirmed,
+                    L"NtGetContextThread failed (" + nt::FormatStatus(got) +
+                        L")"};
         }
+        if (current.Rip != 0 && code.Contains(current.Rip))
+            break;  // in the stub: loader lock released, safe to restore
+
+        // Not in the stub yet. Out of time means the load never returned; leave
+        // the thread running untouched (never force a loader-locked context).
+        if (GetTickCount64() >= deadline) {
+            resumeIfSuspended();
+            return {RecoveryStatus::Unconfirmed,
+                    L"thread did not return to the stub within " +
+                        std::to_wstring(timeoutMs) +
+                        L" ms (likely still inside LoadLibraryW); its context "
+                        L"was left untouched and the remote pages are kept"};
+        }
+        resumeIfSuspended();
+        Sleep(1);
     }
 
-    // Retry once; the thread cannot run while suspended. Two refusals fail.
-    // Write the captured context back as-is so any XSAVE area is preserved.
+    // Rip is in the stub. Write the captured context back as-is so any XSAVE
+    // area is preserved; retry once, since the thread cannot run while
+    // suspended. Two refusals fail.
     nt::Status set = api.NtSetContextThread(thread, saved);
     if (!nt::Ok(set))
         set = api.NtSetContextThread(thread, saved);
@@ -565,6 +614,7 @@ RecoveryOutcome RestoreThread(HANDLE thread, PCONTEXT saved,
         return {RecoveryStatus::Unconfirmed, std::move(detail)};
     }
 
+    suspended = false;  // the restored context is in place; resume it below
     const nt::Status resume = api.NtResumeThread(thread, nullptr);
     if (!nt::Ok(resume)) {
         return {RecoveryStatus::Unconfirmed,
@@ -577,12 +627,9 @@ RecoveryOutcome RestoreThread(HANDLE thread, PCONTEXT saved,
         CheckDeparted(thread, code, data, timeoutMs);
     switch (departure.kind) {
         case Departure::Departed:
-            if (parkedInStub)
-                return {RecoveryStatus::Confirmed, departure.detail};
-            return {RecoveryStatus::Unconfirmed,
-                    L"thread was not parked in the stub when restored (it was "
-                    L"likely still inside LoadLibraryW); its context was forced "
-                    L"back but a clean recovery cannot be confirmed"};
+            // Restored only from inside the stub, so a clean departure is a
+            // confirmed recovery.
+            return {RecoveryStatus::Confirmed, departure.detail};
         case Departure::ThreadExited:
             return {RecoveryStatus::NotApplicable, departure.detail};
         case Departure::StillPresent:
@@ -1221,29 +1268,94 @@ InjectResult InjectHijack(const ProcessInfo& target,
         bool targetExited = false;
         bool threadExited = false;
         std::wstring waitError;
-        // Commit the remaining budget to the accepted thread rather than slice
-        // it across candidates and risk force-restoring a progressing load.
-        const ULONGLONG attemptDeadline = overallDeadline;
 
         // Wait on the stub's completion event plus the process and thread
         // handles, so an exit wakes us immediately and there is no poll.
         const HANDLE waitHandles[3] = {localEvent, process.value, thread.value};
-        const ULONGLONG nowTick = GetTickCount64();
-        ULONGLONG remainTick =
-            attemptDeadline > nowTick ? attemptDeadline - nowTick : 0;
-        if (remainTick > 0xFFFFFFFEull)
-            remainTick = 0xFFFFFFFEull;  // cap below INFINITE
-        const DWORD waited = WaitForMultipleObjects(
-            3, waitHandles, FALSE, static_cast<DWORD>(remainTick));
-        if (waited == WAIT_OBJECT_0) {
-            doneKnown = true;
-        } else if (waited == WAIT_OBJECT_0 + 1) {
-            targetExited = true;
-        } else if (waited == WAIT_OBJECT_0 + 2) {
-            threadExited = true;
-        } else if (waited == WAIT_FAILED) {
-            waitError = L"wait on the completion event failed (Win32 " +
-                        std::to_wstring(GetLastError()) + L")";
+        auto waitUntil = [&](ULONGLONG deadlineTick) -> DWORD {
+            const ULONGLONG now = GetTickCount64();
+            ULONGLONG remain = deadlineTick > now ? deadlineTick - now : 0;
+            if (remain > 0xFFFFFFFEull)
+                remain = 0xFFFFFFFEull;  // cap below INFINITE
+            return WaitForMultipleObjects(3, waitHandles, FALSE,
+                                          static_cast<DWORD>(remain));
+        };
+        auto classify = [&](DWORD waited) {
+            if (waited == WAIT_OBJECT_0)
+                doneKnown = true;
+            else if (waited == WAIT_OBJECT_0 + 1)
+                targetExited = true;
+            else if (waited == WAIT_OBJECT_0 + 2)
+                threadExited = true;
+            else if (waited == WAIT_FAILED)
+                waitError = L"wait on the completion event failed (Win32 " +
+                            std::to_wstring(GetLastError()) + L")";
+        };
+
+        // Two-phase wait. A thread that actually began running the stub has its
+        // Rip leave the stub entry within a few scheduler quanta; a thread that
+        // was blocked in a kernel wait when it was hijacked never runs the
+        // redirected context at all (the pending wait holds its user Rip at the
+        // entry). So probe briefly first: if the thread has not started, restore
+        // it and try the next candidate rather than spend the whole budget on a
+        // thread that will never run. Only a thread that has demonstrably
+        // started gets the remaining budget committed, so a slow load is still
+        // not abandoned early. This is what lets the hijack find a runnable
+        // thread instead of hanging on the first wait-blocked one it picks.
+        constexpr ULONGLONG kLivenessProbeMs = 300;
+        const ULONGLONG probeDeadline =
+            (std::min)(overallDeadline, GetTickCount64() + kLivenessProbeMs);
+        classify(waitUntil(probeDeadline));
+
+        bool tryNextCandidate = false;
+        if (!doneKnown && !targetExited && !threadExited && waitError.empty()) {
+            ULONG prev = 0;
+            if (nt::Ok(api.NtSuspendThread(thread.value, &prev))) {
+                CONTEXT probe{};
+                probe.ContextFlags = CONTEXT_CONTROL;
+                const bool gotCtx =
+                    nt::Ok(api.NtGetContextThread(thread.value, &probe));
+                if (QueryExitState(thread.value, nullptr) ==
+                    ExitState::Exited) {
+                    threadExited = true;
+                } else if (gotCtx && probe.Rip != 0 && probe.Rip != codeBase) {
+                    // Executing the stub: commit the remaining budget to it.
+                    api.NtResumeThread(thread.value, nullptr);
+                    classify(waitUntil(overallDeadline));
+                } else {
+                    // Never scheduled our code (a wait-blocked thread). Restore
+                    // it - it is suspended by us now - and move to the next
+                    // candidate. If recovery cannot be confirmed, stop rather
+                    // than disturb further threads.
+                    const RecoveryOutcome recovery = RestoreThread(
+                        thread.value, saved.ctx, codeRegion, dataRegion,
+                        recoveryTimeoutMs, true);
+                    result.recovery = recovery.status;
+                    if (recovery.status == RecoveryStatus::Confirmed ||
+                        recovery.status == RecoveryStatus::NotApplicable) {
+                        pages.safeToFree = true;
+                        tryNextCandidate = true;
+                    } else {
+                        report(Stage::Await, false, L"unresponsive");
+                        return finish(
+                            ResultStatus::OperationFailed,
+                            L"tid " + std::to_wstring(candidate.tid) +
+                                L" did not begin executing the stub and its "
+                                L"recovery was not confirmed: " +
+                                recovery.detail);
+                    }
+                }
+            } else {
+                // Could not suspend to probe; commit the budget as before.
+                classify(waitUntil(overallDeadline));
+            }
+        }
+
+        if (tryNextCandidate) {
+            report(Stage::Await, false,
+                   L"tid " + std::to_wstring(candidate.tid) +
+                       L" did not run; trying next thread");
+            continue;
         }
 
         report(Stage::Await, false,
