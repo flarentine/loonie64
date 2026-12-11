@@ -710,20 +710,18 @@ int wmain(int argc, wchar_t** argv) {
     loonie::InjectResult result;
     if (options.method == loonie::InjectMethod::Auto) {
         result = runMethod(loonie::InjectMethod::CreateThread);
-        // Fall back to hijacking only when thread creation itself did not take
-        // (e.g. the target blocks remote threads). Terminal outcomes - a load,
-        // a bad target/arch/input, or an already-present module - are kept.
-        const bool keep =
-            result.moduleLoaded ||
-            result.status == loonie::ResultStatus::Success ||
-            result.status == loonie::ResultStatus::InvalidInput ||
-            result.status == loonie::ResultStatus::UnsupportedArchitecture ||
-            result.status == loonie::ResultStatus::TargetUnavailable;
-        if (!keep) {
+        // Fall back to hijacking only when a remote thread could not be created
+        // at all (NtCreateThreadEx blocked or unavailable). Every other outcome
+        // is terminal and kept - a load, an already-present module, a bad
+        // target/arch/input, and, crucially, a thread that ran but whose
+        // LoadLibraryW genuinely failed (missing dependency or bad image), which
+        // hijacking would only repeat with the same result while needlessly
+        // disturbing a live thread.
+        if (result.remoteThreadBlocked) {
             ui::Line(L"  " +
                      ui::Paint(ui::kDim,
-                               L"- thread creation did not take; falling back "
-                               L"to hijack"));
+                               L"- remote thread creation was blocked; falling "
+                               L"back to hijack"));
             result = runMethod(loonie::InjectMethod::Hijack);
         }
     } else {

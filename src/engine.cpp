@@ -136,6 +136,97 @@ struct Handle {
     }
 };
 
+// Outcome of a shared precondition step: ok, or a status + message the caller
+// routes through its own finish() so cleanup and reporting stay per-method.
+struct Precheck {
+    bool ok = false;
+    ResultStatus status = ResultStatus::OperationFailed;
+    std::wstring message;
+};
+
+// Input and precondition validation shared by every injection method. No target
+// handle is opened until these pass. Kept in one place so the reuse guards and
+// the supported-payload rules cannot drift between the three methods.
+Precheck ValidateCommonInputs(const ProcessInfo& target,
+                              const std::wstring& dllPath, DWORD timeoutMs,
+                              const PeInfo& payload, nt::Api& api) {
+    if (target.pid == 0)
+        return {false, ResultStatus::InvalidInput, L"target PID is zero"};
+    if (target.creationTime == 0)
+        return {false, ResultStatus::TargetUnavailable,
+                L"target creation time is unavailable; refusing to rely on a "
+                L"possibly reused PID"};
+    if (dllPath.empty())
+        return {false, ResultStatus::InvalidInput, L"payload path is empty"};
+    if (dllPath.size() > kMaxPathBytes / sizeof(wchar_t) - 1)
+        return {false, ResultStatus::InvalidInput,
+                L"payload path exceeds the supported 32,767 characters"};
+    if (timeoutMs < 100 || timeoutMs > 600000)
+        return {false, ResultStatus::InvalidInput,
+                L"timeout is outside the supported range"};
+    if (!api.ready)
+        return {false, ResultStatus::OperationFailed,
+                L"native API unavailable: " + api.loadError};
+    if (payload.status != PeStatus::Ok ||
+        payload.machine != PeMachine::Amd64 || !payload.is64Bit ||
+        !payload.isDll)
+        return {false, ResultStatus::UnsupportedArchitecture,
+                L"payload is not a supported native x64 DLL"};
+    return {true, ResultStatus::Success, L""};
+}
+
+// Open the target, confirm it is still the enumerated process (guarding against
+// PID reuse between enumeration and open) and that it is a native x64 process.
+// On success *process holds the opened handle and Stage::Open has been reported
+// begin/end. Shared so the identity and architecture guards are defined once.
+Precheck OpenAndValidateTarget(const ProcessInfo& target, nt::Api& api,
+                               Handle* process, const ProgressSink& progress) {
+    auto report = [&](Stage stage, bool begin, std::wstring detail) {
+        if (progress)
+            progress(stage, begin, detail);
+    };
+
+    report(Stage::Open, true, L"");
+    nt::ObjectAttributes attributes{};
+    attributes.Length = sizeof(attributes);
+    nt::ClientId processId{
+        reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(target.pid)), nullptr};
+    const nt::Status openStatus = api.NtOpenProcess(
+        &process->value, kProcessAccess, &attributes, &processId);
+    if (!nt::Ok(openStatus) || !process->value)
+        return {false, ResultStatus::TargetUnavailable,
+                L"cannot open pid " + std::to_wstring(target.pid) + L" (" +
+                    nt::FormatStatus(openStatus) + L")"};
+
+    ULONGLONG actualCreation = 0;
+    std::wstring identityError;
+    if (!QueryProcessCreationTime(process->value, &actualCreation,
+                                  &identityError))
+        return {false, ResultStatus::TargetUnavailable,
+                L"cannot verify target identity: " + identityError};
+    if (actualCreation != target.creationTime)
+        return {false, ResultStatus::TargetUnavailable,
+                L"pid " + std::to_wstring(target.pid) +
+                    L" was reused or the target exited during enumeration"};
+
+    std::wstring architectureError;
+    const Architecture architecture =
+        QueryArchitecture(process->value, &architectureError);
+    if (architecture == Architecture::Unknown)
+        return {false, ResultStatus::TargetUnavailable,
+                L"cannot determine target architecture: " + architectureError};
+    if (architecture != Architecture::X64)
+        return {false, ResultStatus::UnsupportedArchitecture,
+                L"target architecture is " +
+                    std::wstring(ArchitectureName(architecture)) +
+                    L"; loonie supports native x64 targets only"};
+
+    report(Stage::Open, false,
+           L"pid " + std::to_wstring(target.pid) + L" (" + target.imageName +
+               L")");
+    return {true, ResultStatus::Success, L""};
+}
+
 nt::Status Allocate(HANDLE process, SIZE_T size, ULONG protect, void** out) {
     void* base = nullptr;
     SIZE_T region = size;
@@ -760,32 +851,16 @@ InjectResult InjectHijack(const ProcessInfo& target,
 
     // Stage 1: input and precondition validation. No target handle is opened
     // until these checks pass.
-    if (target.pid == 0)
-        return finish(ResultStatus::InvalidInput, L"target PID is zero");
-    if (target.creationTime == 0) {
-        return finish(ResultStatus::TargetUnavailable,
-                      L"target creation time is unavailable; refusing to rely "
-                      L"on a possibly reused PID");
+    if (const Precheck pre =
+            ValidateCommonInputs(target, dllPath, timeoutMs, payload, api);
+        !pre.ok) {
+        return finish(pre.status, pre.message);
     }
-    if (dllPath.empty())
-        return finish(ResultStatus::InvalidInput, L"payload path is empty");
-    if (dllPath.size() > kMaxPathBytes / sizeof(wchar_t) - 1) {
+    // recoveryTimeoutMs is enforced here too, not only in the CLI, so any
+    // caller of the engine gets the same bounds as timeoutMs.
+    if (recoveryTimeoutMs < 100 || recoveryTimeoutMs > 60000) {
         return finish(ResultStatus::InvalidInput,
-                      L"payload path exceeds the supported 32,767 characters");
-    }
-    if (timeoutMs < 100 || timeoutMs > 600000) {
-        return finish(ResultStatus::InvalidInput,
-                      L"timeout is outside the supported range");
-    }
-    if (!api.ready) {
-        return finish(ResultStatus::OperationFailed,
-                      L"native API unavailable: " + api.loadError);
-    }
-    if (payload.status != PeStatus::Ok ||
-        payload.machine != PeMachine::Amd64 || !payload.is64Bit ||
-        !payload.isDll) {
-        return finish(ResultStatus::UnsupportedArchitecture,
-                      L"payload is not a supported native x64 DLL");
+                      L"recovery timeout is outside the supported range");
     }
 
     const SIZE_T pathBytes = (dllPath.size() + 1) * sizeof(wchar_t);
@@ -801,54 +876,16 @@ InjectResult InjectHijack(const ProcessInfo& target,
     dataSize = stackOffset + kStackSize;
 
     // Stage 2: open and validate the target identity and architecture.
-    report(Stage::Open, true, L"");
-    nt::ObjectAttributes attributes{};
-    attributes.Length = sizeof(attributes);
-    nt::ClientId processId{
-        reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(target.pid)), nullptr};
-
-    const nt::Status openStatus =
-        api.NtOpenProcess(&process.value, kProcessAccess, &attributes,
-                          &processId);
-    if (!nt::Ok(openStatus) || !process.value) {
-        return finish(ResultStatus::TargetUnavailable,
-                      L"cannot open pid " + std::to_wstring(target.pid) +
-                          L" (" + nt::FormatStatus(openStatus) + L")");
+    if (const Precheck opened =
+            OpenAndValidateTarget(target, api, &process, progress);
+        !opened.ok) {
+        return finish(opened.status, opened.message);
     }
     pages.process = process.value;
 
-    ULONGLONG actualCreation = 0;
-    std::wstring identityError;
-    if (!QueryProcessCreationTime(process.value, &actualCreation,
-                                  &identityError)) {
-        return finish(ResultStatus::TargetUnavailable,
-                      L"cannot verify target identity: " + identityError);
-    }
-    if (actualCreation != target.creationTime) {
-        return finish(ResultStatus::TargetUnavailable,
-                      L"pid " + std::to_wstring(target.pid) +
-                          L" was reused or the target exited during "
-                          L"enumeration");
-    }
-
-    std::wstring architectureError;
-    const Architecture architecture =
-        QueryArchitecture(process.value, &architectureError);
-    if (architecture == Architecture::Unknown) {
-        return finish(ResultStatus::TargetUnavailable,
-                      L"cannot determine target architecture: " +
-                          architectureError);
-    }
-    if (architecture != Architecture::X64) {
-        return finish(ResultStatus::UnsupportedArchitecture,
-                      L"target architecture is " +
-                          std::wstring(ArchitectureName(architecture)) +
-                          L"; loonie supports native x64 targets only");
-    }
-
-    report(Stage::Open, false,
-           L"pid " + std::to_wstring(target.pid) + L" (" + target.imageName +
-               L")");
+    // Reused below when opening candidate threads.
+    nt::ObjectAttributes attributes{};
+    attributes.Length = sizeof(attributes);
 
     // Snapshot modules already present, to tell an already-loaded module apart
     // from one this run loaded. Best-effort.
@@ -1387,29 +1424,11 @@ InjectResult InjectApc(const ProcessInfo& target,
         return result;
     };
 
-    // Stage 1: validation (same preconditions as the hijack path).
-    if (target.pid == 0)
-        return finish(ResultStatus::InvalidInput, L"target PID is zero");
-    if (target.creationTime == 0)
-        return finish(ResultStatus::TargetUnavailable,
-                      L"target creation time is unavailable; refusing to rely "
-                      L"on a possibly reused PID");
-    if (dllPath.empty())
-        return finish(ResultStatus::InvalidInput, L"payload path is empty");
-    if (dllPath.size() > kMaxPathBytes / sizeof(wchar_t) - 1)
-        return finish(ResultStatus::InvalidInput,
-                      L"payload path exceeds the supported 32,767 characters");
-    if (timeoutMs < 100 || timeoutMs > 600000)
-        return finish(ResultStatus::InvalidInput,
-                      L"timeout is outside the supported range");
-    if (!api.ready)
-        return finish(ResultStatus::OperationFailed,
-                      L"native API unavailable: " + api.loadError);
-    if (payload.status != PeStatus::Ok ||
-        payload.machine != PeMachine::Amd64 || !payload.is64Bit ||
-        !payload.isDll)
-        return finish(ResultStatus::UnsupportedArchitecture,
-                      L"payload is not a supported native x64 DLL");
+    // Stage 1: validation (same preconditions as every method).
+    if (const Precheck pre =
+            ValidateCommonInputs(target, dllPath, timeoutMs, payload, api);
+        !pre.ok)
+        return finish(pre.status, pre.message);
 
     // The module's base name as the target loader will list it.
     std::wstring filename = dllPath;
@@ -1421,45 +1440,10 @@ InjectResult InjectApc(const ProcessInfo& target,
                       L"payload path has no file name");
 
     // Stage 2: open and validate target identity and architecture.
-    report(Stage::Open, true, L"");
-    nt::ObjectAttributes attributes{};
-    attributes.Length = sizeof(attributes);
-    nt::ClientId processId{
-        reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(target.pid)), nullptr};
-    const nt::Status openStatus = api.NtOpenProcess(
-        &process.value, kProcessAccess, &attributes, &processId);
-    if (!nt::Ok(openStatus) || !process.value)
-        return finish(ResultStatus::TargetUnavailable,
-                      L"cannot open pid " + std::to_wstring(target.pid) + L" (" +
-                          nt::FormatStatus(openStatus) + L")");
-
-    ULONGLONG actualCreation = 0;
-    std::wstring identityError;
-    if (!QueryProcessCreationTime(process.value, &actualCreation,
-                                  &identityError))
-        return finish(ResultStatus::TargetUnavailable,
-                      L"cannot verify target identity: " + identityError);
-    if (actualCreation != target.creationTime)
-        return finish(ResultStatus::TargetUnavailable,
-                      L"pid " + std::to_wstring(target.pid) +
-                          L" was reused or the target exited during "
-                          L"enumeration");
-
-    std::wstring architectureError;
-    const Architecture architecture =
-        QueryArchitecture(process.value, &architectureError);
-    if (architecture == Architecture::Unknown)
-        return finish(ResultStatus::TargetUnavailable,
-                      L"cannot determine target architecture: " +
-                          architectureError);
-    if (architecture != Architecture::X64)
-        return finish(ResultStatus::UnsupportedArchitecture,
-                      L"target architecture is " +
-                          std::wstring(ArchitectureName(architecture)) +
-                          L"; loonie supports native x64 targets only");
-    report(Stage::Open, false,
-           L"pid " + std::to_wstring(target.pid) + L" (" + target.imageName +
-               L")");
+    if (const Precheck opened =
+            OpenAndValidateTarget(target, api, &process, progress);
+        !opened.ok)
+        return finish(opened.status, opened.message);
 
     // If the module is already loaded there is nothing to do: report it rather
     // than queue a redundant APC and leak a page.
@@ -1633,28 +1617,10 @@ InjectResult InjectCreateThread(const ProcessInfo& target,
     };
 
     // Stage 1: validation (same preconditions as the other methods).
-    if (target.pid == 0)
-        return finish(ResultStatus::InvalidInput, L"target PID is zero");
-    if (target.creationTime == 0)
-        return finish(ResultStatus::TargetUnavailable,
-                      L"target creation time is unavailable; refusing to rely "
-                      L"on a possibly reused PID");
-    if (dllPath.empty())
-        return finish(ResultStatus::InvalidInput, L"payload path is empty");
-    if (dllPath.size() > kMaxPathBytes / sizeof(wchar_t) - 1)
-        return finish(ResultStatus::InvalidInput,
-                      L"payload path exceeds the supported 32,767 characters");
-    if (timeoutMs < 100 || timeoutMs > 600000)
-        return finish(ResultStatus::InvalidInput,
-                      L"timeout is outside the supported range");
-    if (!api.ready)
-        return finish(ResultStatus::OperationFailed,
-                      L"native API unavailable: " + api.loadError);
-    if (payload.status != PeStatus::Ok ||
-        payload.machine != PeMachine::Amd64 || !payload.is64Bit ||
-        !payload.isDll)
-        return finish(ResultStatus::UnsupportedArchitecture,
-                      L"payload is not a supported native x64 DLL");
+    if (const Precheck pre =
+            ValidateCommonInputs(target, dllPath, timeoutMs, payload, api);
+        !pre.ok)
+        return finish(pre.status, pre.message);
 
     std::wstring filename = dllPath;
     const size_t slash = filename.find_last_of(L"\\/");
@@ -1664,50 +1630,18 @@ InjectResult InjectCreateThread(const ProcessInfo& target,
         return finish(ResultStatus::InvalidInput,
                       L"payload path has no file name");
 
-    if (!api.NtCreateThreadEx)
+    if (!api.NtCreateThreadEx) {
+        // No remote thread can be created at all; Auto should fall back.
+        result.remoteThreadBlocked = true;
         return finish(ResultStatus::OperationFailed,
                       L"NtCreateThreadEx is unavailable on this system");
+    }
 
     // Stage 2: open and validate target identity and architecture.
-    report(Stage::Open, true, L"");
-    nt::ObjectAttributes attributes{};
-    attributes.Length = sizeof(attributes);
-    nt::ClientId processId{
-        reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(target.pid)), nullptr};
-    const nt::Status openStatus = api.NtOpenProcess(
-        &process.value, kProcessAccess, &attributes, &processId);
-    if (!nt::Ok(openStatus) || !process.value)
-        return finish(ResultStatus::TargetUnavailable,
-                      L"cannot open pid " + std::to_wstring(target.pid) + L" (" +
-                          nt::FormatStatus(openStatus) + L")");
-
-    ULONGLONG actualCreation = 0;
-    std::wstring identityError;
-    if (!QueryProcessCreationTime(process.value, &actualCreation,
-                                  &identityError))
-        return finish(ResultStatus::TargetUnavailable,
-                      L"cannot verify target identity: " + identityError);
-    if (actualCreation != target.creationTime)
-        return finish(ResultStatus::TargetUnavailable,
-                      L"pid " + std::to_wstring(target.pid) +
-                          L" was reused or the target exited during "
-                          L"enumeration");
-
-    std::wstring architectureError;
-    const Architecture architecture =
-        QueryArchitecture(process.value, &architectureError);
-    if (architecture == Architecture::Unknown)
-        return finish(ResultStatus::TargetUnavailable,
-                      L"cannot determine target architecture: " +
-                          architectureError);
-    if (architecture != Architecture::X64)
-        return finish(ResultStatus::UnsupportedArchitecture,
-                      L"target architecture is " +
-                          std::wstring(ArchitectureName(architecture)) +
-                          L"; loonie supports native x64 targets only");
-    report(Stage::Open, false,
-           L"pid " + std::to_wstring(target.pid) + L" (" + target.imageName +
-               L")");
+    if (const Precheck opened =
+            OpenAndValidateTarget(target, api, &process, progress);
+        !opened.ok)
+        return finish(opened.status, opened.message);
 
     // If the module is already loaded there is nothing to do.
     report(Stage::Prepare, true, L"");
@@ -1768,6 +1702,9 @@ InjectResult InjectCreateThread(const ProcessInfo& target,
     if (!nt::Ok(createStatus) || !thread.value) {
         report(Stage::Spawn, false, L"failed");
         result.recovery = RecoveryStatus::NotApplicable;
+        // The thread never ran, so this is a blocked mechanism, not a failed
+        // load: let Auto fall back to hijacking.
+        result.remoteThreadBlocked = true;
         return finish(ResultStatus::OperationFailed,
                       L"NtCreateThreadEx failed (" +
                           nt::FormatStatus(createStatus) +
