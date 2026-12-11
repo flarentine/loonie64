@@ -89,7 +89,9 @@ suspended thread. The trade-offs: a user APC runs only when a thread enters an
 the DLL does not load (and may load later, once one does); `LoadLibraryW`'s
 return value and `GetLastError` are not captured, so the load is confirmed by
 walking the loader list and matching the module name, not by a returned
-handle; and one small page holding the DLL path is intentionally left mapped,
+handle — which also means a timeout cannot distinguish a thread that never
+became alertable from one that ran `LoadLibraryW` and saw it fail; and one
+small page holding the DLL path is intentionally left mapped,
 because a queued APC that has not yet fired still references it and a user APC
 cannot be cancelled. The page is reclaimed when the target process exits.
 

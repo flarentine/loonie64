@@ -1652,9 +1652,12 @@ InjectResult InjectApc(const ProcessInfo& target,
 
     if (moduleBase == 0)
         return finish(ResultStatus::OperationFailed,
-                      L"the APC was queued but no thread entered an alertable "
-                      L"wait in time, so LoadLibraryW did not run; the DLL may "
-                      L"still load when a thread next becomes alertable");
+                      L"the APC was queued but the module did not appear within "
+                      L"the timeout. Either no thread entered an alertable wait, "
+                      L"so LoadLibraryW never ran, or it ran and the load failed "
+                      L"- the APC path reads no return value and cannot tell "
+                      L"these apart. In the first case the DLL may still load "
+                      L"once a thread becomes alertable.");
 
     report(Stage::Verify, true, L"");
     result.moduleLoaded = true;
