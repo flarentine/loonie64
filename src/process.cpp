@@ -283,6 +283,8 @@ bool ParseThreadsForPid(const unsigned char* data, std::size_t size, DWORD pid,
                 if (list[i].CreateTime.QuadPart > 0)
                     thread.creationTime =
                         static_cast<ULONGLONG>(list[i].CreateTime.QuadPart);
+                thread.kernelTime = list[i].KernelTime.QuadPart;
+                thread.userTime = list[i].UserTime.QuadPart;
                 threads->push_back(thread);
             }
             found = true;

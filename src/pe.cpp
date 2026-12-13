@@ -1,9 +1,10 @@
-// pe.cpp - bounded, header-only PE inspection.
+// pe.cpp - bounded, header-only PE inspection and payload hashing.
 #include "pe.h"
 
 #include "bounds.h"
 
 #include <windows.h>
+#include <bcrypt.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -14,8 +15,45 @@
 namespace loonie {
 namespace {
 
+#ifndef NT_SUCCESS
+#define NT_SUCCESS(status) (((NTSTATUS)(status)) >= 0)
+#endif
+
 constexpr std::uint64_t kMaxHeaderImageBytes = 2ull * 1024ull * 1024ull;
 constexpr std::uint32_t kMaxSections = 96;  // Windows loader limit.
+// Policy, not a parser bound: a payload larger than this is refused before the
+// target is opened, so the pre- and post-load hashes stay seconds, not minutes.
+constexpr std::uint64_t kMaxPayloadFileBytes = 2ull * 1024ull * 1024ull * 1024ull;
+
+// BCrypt owns kernel resources; both guards release in one place each, in
+// declaration order, so no early return can leak an algorithm or hash object.
+struct AlgorithmHandle {
+    BCRYPT_ALG_HANDLE value = nullptr;
+    AlgorithmHandle() = default;
+    AlgorithmHandle(const AlgorithmHandle&) = delete;
+    AlgorithmHandle& operator=(const AlgorithmHandle&) = delete;
+    ~AlgorithmHandle() {
+        if (value)
+            BCryptCloseAlgorithmProvider(value, 0);
+    }
+};
+
+struct HashHandle {
+    BCRYPT_HASH_HANDLE value = nullptr;
+    HashHandle() = default;
+    HashHandle(const HashHandle&) = delete;
+    HashHandle& operator=(const HashHandle&) = delete;
+    ~HashHandle() {
+        if (value)
+            BCryptDestroyHash(value);
+    }
+};
+
+std::wstring NtStatusCode(NTSTATUS status) {
+    wchar_t buffer[32];
+    swprintf_s(buffer, L"NTSTATUS 0x%08X", static_cast<unsigned int>(status));
+    return buffer;
+}
 
 std::wstring Win32Message(DWORD code) {
     LPWSTR buffer = nullptr;
@@ -386,6 +424,13 @@ bool IsSupportedPayload(const PeInfo& info, std::wstring* reason) {
             *reason = info.error;
         return false;
     }
+    if (info.fileSize > kMaxPayloadFileBytes) {
+        if (reason) {
+            *reason = L"payload is " + std::to_wstring(info.fileSize) +
+                      L" bytes; the supported limit is 2 GiB";
+        }
+        return false;
+    }
     if (info.machine != PeMachine::Amd64 || !info.is64Bit) {
         if (reason) {
             *reason = L"payload is ";
@@ -397,6 +442,93 @@ bool IsSupportedPayload(const PeInfo& info, std::wstring* reason) {
     if (!info.isDll) {
         if (reason)
             *reason = L"payload is not a DLL";
+        return false;
+    }
+    return true;
+}
+
+bool HashFileSha256(const std::wstring& path, std::vector<std::uint8_t>* digest,
+                    std::wstring* error) {
+    if (!digest) {
+        if (error)
+            *error = L"internal error: no digest output";
+        return false;
+    }
+    digest->clear();
+
+    std::wstring openError;
+    FileHandle file{OpenPayload(path, &openError)};
+    if (file.value == INVALID_HANDLE_VALUE) {
+        if (error)
+            *error = L"cannot open payload: " + openError;
+        return false;
+    }
+
+    LARGE_INTEGER fileSize{};
+    if (!GetFileSizeEx(file.value, &fileSize) || fileSize.QuadPart <= 0) {
+        if (error)
+            *error = L"cannot query payload size for hashing";
+        return false;
+    }
+
+    AlgorithmHandle algorithm;
+    NTSTATUS status = BCryptOpenAlgorithmProvider(
+        &algorithm.value, BCRYPT_SHA256_ALGORITHM, nullptr, 0);
+    if (!NT_SUCCESS(status)) {
+        if (error)
+            *error = L"cannot open the SHA-256 provider (" +
+                     NtStatusCode(status) + L")";
+        return false;
+    }
+    HashHandle hash;
+    status = BCryptCreateHash(algorithm.value, &hash.value, nullptr, 0, nullptr,
+                              0, 0);
+    if (!NT_SUCCESS(status)) {
+        if (error)
+            *error = L"cannot create the hash object (" + NtStatusCode(status) +
+                     L")";
+        return false;
+    }
+
+    // Stream in chunks: a payload up to the 2 GiB policy limit never needs to
+    // be held in memory to be hashed.
+    constexpr std::uint64_t kHashChunkBytes = 1024ull * 1024ull;
+    std::vector<std::uint8_t> chunk(static_cast<std::size_t>(kHashChunkBytes));
+    std::uint64_t remaining = static_cast<std::uint64_t>(fileSize.QuadPart);
+    while (remaining > 0) {
+        const std::uint64_t want64 =
+            remaining < kHashChunkBytes ? remaining : kHashChunkBytes;
+        const DWORD want = static_cast<DWORD>(want64);
+        DWORD got = 0;
+        if (!ReadFile(file.value, chunk.data(), want, &got, nullptr)) {
+            if (error)
+                *error = L"cannot read payload for hashing: " +
+                         Win32Message(GetLastError());
+            return false;
+        }
+        if (got == 0) {
+            if (error)
+                *error = L"payload shrank while being hashed";
+            return false;
+        }
+        status = BCryptHashData(hash.value, chunk.data(), got, 0);
+        if (!NT_SUCCESS(status)) {
+            if (error)
+                *error = L"cannot hash the payload (" + NtStatusCode(status) +
+                         L")";
+            return false;
+        }
+        remaining -= got;
+    }
+
+    digest->assign(kSha256Bytes, 0);
+    const NTSTATUS finishStatus = BCryptFinishHash(
+        hash.value, digest->data(), static_cast<ULONG>(digest->size()), 0);
+    if (!NT_SUCCESS(finishStatus)) {
+        digest->clear();
+        if (error)
+            *error = L"cannot finish the payload hash (" +
+                     NtStatusCode(finishStatus) + L")";
         return false;
     }
     return true;

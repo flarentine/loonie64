@@ -11,6 +11,10 @@
 
 namespace loonie {
 
+// When true, every significant engine operation emits a [trace] line to stderr.
+// Set by main before any engine call; never toggled mid-run.
+extern bool g_verbose;
+
 // Coarse stages of an injection, reported through a ProgressSink. begin=true
 // when a stage starts, begin=false with a short detail word when it completes;
 // a stage that fails never reports completion.
@@ -102,6 +106,24 @@ struct InjectResult {
     DWORD elapsedMs = 0;
 };
 
+enum class EjectStatus {
+    Success,
+    InvalidInput,
+    TargetUnavailable,
+    ModuleNotFound,
+    OperationFailed
+};
+
+struct EjectResult {
+    EjectStatus status = EjectStatus::OperationFailed;
+    std::wstring message;
+    DWORD pid = 0;
+    std::uintptr_t moduleBase = 0;
+    DWORD elapsedMs = 0;
+};
+
+const wchar_t* EjectStatusName(EjectStatus status);
+
 // Stronger than a bare success/failure flag: success requires a loaded module,
 // confirmed (or no-longer-applicable) thread recovery, and complete cleanup.
 bool IsSuccessfulResult(const InjectResult& result);
@@ -117,9 +139,14 @@ const wchar_t* VerifyStatusName(VerifyStatus status);
 // returned handle is verified against the loader list (see VerifyStatus).
 // timeoutMs is the module-load budget; recoveryTimeoutMs the per-attempt
 // budget for confirming the thread left the stub.
+// payloadSha256 is the digest captured before the target was opened; every
+// method re-hashes the on-disk file once the load is confirmed and refuses
+// success on a mismatch, so a payload swapped in mid-run is reported instead
+// of vouched for.
 InjectResult InjectHijack(const ProcessInfo& target,
                           const std::vector<ThreadInfo>& threads,
                           const PeInfo& payload, const std::wstring& dllPath,
+                          const std::vector<std::uint8_t>& payloadSha256,
                           DWORD timeoutMs, DWORD recoveryTimeoutMs = 2000,
                           const ProgressSink& progress = ProgressSink{});
 
@@ -134,6 +161,7 @@ InjectResult InjectHijack(const ProcessInfo& target,
 InjectResult InjectApc(const ProcessInfo& target,
                        const std::vector<ThreadInfo>& threads,
                        const PeInfo& payload, const std::wstring& dllPath,
+                       const std::vector<std::uint8_t>& payloadSha256,
                        DWORD timeoutMs,
                        const ProgressSink& progress = ProgressSink{});
 
@@ -147,7 +175,18 @@ InjectResult InjectApc(const ProcessInfo& target,
 // is freed once the thread returns, unless the load overran the timeout.
 InjectResult InjectCreateThread(const ProcessInfo& target,
                                 const PeInfo& payload,
-                                const std::wstring& dllPath, DWORD timeoutMs,
+                                const std::wstring& dllPath,
+                                const std::vector<std::uint8_t>& payloadSha256,
+                                DWORD timeoutMs,
                                 const ProgressSink& progress = ProgressSink{});
+
+// Unload a DLL from a remote process by calling FreeLibrary through a dedicated
+// remote thread. The module is located in the target's loader list by its full
+// path (or base name as a fallback); a second loader walk after FreeLibrary
+// returns confirms the module is gone. timeoutMs is the budget for the remote
+// FreeLibrary call.
+EjectResult Eject(const ProcessInfo& target, const std::wstring& dllPath,
+                  DWORD timeoutMs,
+                  const ProgressSink& progress = ProgressSink{});
 
 }  // namespace loonie

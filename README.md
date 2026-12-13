@@ -41,6 +41,9 @@ Whichever route it takes, it then reads the target's own loader list to make
 sure the DLL really loaded, so a success message means the module is genuinely
 there.
 
+It can also unload a DLL from a target process (`--eject`), and a `--verbose`
+flag dumps a detailed operation trace for debugging.
+
 ## Demonstration
 
 One run against a small multi-threaded test host, shown from both sides. It uses
@@ -74,22 +77,37 @@ Four ways in, chosen for you unless you ask for a specific one:
 | `auto` *(default)* | Creates a thread, hijacks if that is blocked | The right pick for most programs |
 | `thread` | Runs `LoadLibraryW` on a brand new thread | Leaves every existing thread alone |
 | `hijack` | Redirects one existing thread through a stub | Saves and restores its AVX/AVX-512 state |
-| `apc` | Queues a `LoadLibraryW` APC | Fires when a thread next waits alertably |
+| `apc` | Queues a `LoadLibraryW` APC | One thread, one special APC; fires on its next interruptible wait (alertable-only spray on Windows 10 before 2004) |
 
 A few things it is careful about:
 
 - It confirms the load by walking the target's own module list rather than
   trusting the handle it got back. A module that was already loaded is reported
-  apart from one this run brought in.
+  apart from one this run brought in, and the APC and thread methods match the
+  module by its full path, so two DLLs that share a file name cannot be
+  confused.
+- It hashes the payload before opening the target and re-hashes it after the
+  load is confirmed, so a file swapped in mid-run is reported instead of being
+  vouched for by the earlier validation.
+- Export addresses are resolved against the target's own loader list, not
+  assumed from this process; if the target does not show the module, the run
+  fails instead of guessing.
 - When a load fails it reads the target's `GetLastError` and tells you the Win32
   reason.
 - Recovery and cleanup each get their own result. If a hijacked thread could not
   be put back cleanly, it says so instead of calling the run a success.
-- It waits on a signal from inside the target rather than polling, and never
-  pins a core.
+- It waits on a signal from inside the target for the load itself; the APC
+  method samples the loader list while it waits and hijack recovery polls a
+  thread context briefly — none of it pins a core, and an unrecovered thread
+  parks in a kernel wait rather than a spin loop.
 - It checks the payload before it opens the target, refuses a name that matches
   more than one process, and catches a PID or TID that got reused mid run.
-- Static C++ runtime, no external libraries.
+- The hijack method scores candidate threads before picking one: threads already
+  in a wait state are preferred, the main thread and threads holding critical
+  sections are avoided, and threads with high kernel-time ratios are penalized.
+- Static C++ runtime, no external libraries. The parsers and the stub code
+  generator are covered by a unit-test suite (`loonie_tests`, no elevation
+  needed).
 
 ## Requirements
 
@@ -120,11 +138,15 @@ Prefer plain CMake? From a Developer PowerShell for VS 2022:
 ```powershell
 cmake -S . -B build -A x64
 cmake --build build --config Release
+ctest --test-dir build -C Release
 ```
 
-Either way the binary lands at `build\bin\Release\loonie.exe`.
+Either way the binary lands at `build\bin\Release\loonie.exe`, and the test
+suite at `build\bin\Release\loonie_tests.exe`.
 
 ## Usage
+
+### Injection (default)
 
 ```text
 loonie -i <dll> -o <process.exe|pid>
@@ -137,6 +159,7 @@ loonie -i <dll> -o <process.exe|pid>
       --recovery-timeout <ms>
                           how long to confirm a hijacked thread, 100 to 60000
                           (default 2000; hijack only)
+      --verbose           dump a detailed operation trace to stderr
   -h, --help              show help
   -V, --version           show version
 ```
@@ -147,16 +170,49 @@ A few examples:
 loonie -i plugin.dll -o 4712
 loonie -i plugin.dll -o target.exe
 loonie -i plugin.dll -o target.exe --method hijack
+loonie -i plugin.dll -o target.exe --verbose
 ```
 
 Leave `--method` off and `auto` handles it: a new thread first, hijack if the
 target blocks that. Reach for `--method apc` when you want the quietest option
-and can wait for a thread to hit an alertable wait.
+and can wait for a thread to hit a wait.
+
+### Ejection
+
+```text
+loonie -e <dll> -o <process.exe|pid>
+
+  -e, --eject <path|name>   DLL to unload from the target
+  -o, --object <target>     target process image name or PID
+      --timeout <ms>        how long to wait for the unload, 100 to 600000
+                            (default 8000)
+      --verbose             dump a detailed operation trace to stderr
+```
+
+Examples:
+
+```text
+loonie -e payload.dll -o target.exe
+loonie -e C:\full\path\payload.dll -o 4712
+```
+
+Ejection finds the named module in the target's loader list and calls
+`FreeLibrary` via a remote thread. It then re-walks the loader list to confirm
+the module is gone. A full path is matched first; if that fails it falls back
+to matching the base file name alone. `--method` and `--recovery-timeout` do
+not apply to ejection.
+
+### Common options
 
 Image names are matched without case. If a name has no extension and nothing
 matches, `.exe` is tried. If the name hits more than one process, Loonie lists
-them and stops so you can pass a PID. Injection needs administrator rights, and
-the payload and your elevation are checked before any target is opened.
+them and stops so you can pass a PID. Both injection and ejection need
+administrator rights, and elevation is checked before any target is opened.
+
+Failures are written to stderr and progress to stdout, so a script can separate
+them by stream. Redirected output is UTF-8. Pass `--verbose` to dump a
+`[trace]`-prefixed operation log to stderr — useful for diagnosing why a
+particular method failed or which thread was selected.
 
 ## Exit codes
 
@@ -171,11 +227,14 @@ the payload and your elevation are checked before any target is opened.
 | 6 | Thread recovery not confirmed |
 | 7 | Remote cleanup incomplete |
 | 8 | Unsupported host |
+| 9 | Ejection failed |
 
 Code 4 means the load did not happen but the target was either never touched or
 put back the way it was. On code 6 the remote pages are left in place on
 purpose, since freeing them while the thread might still be running there could
-crash the target.
+crash the target. Code 9 covers all ejection failures: the module was not found,
+the remote `FreeLibrary` call failed, or the module was still present after the
+call returned.
 
 ## Limitations
 

@@ -1,5 +1,6 @@
 // main.cpp - command line, validation, output and exit codes.
 #include "engine.h"
+#include "numeric.h"
 #include "pe.h"
 #include "process.h"
 
@@ -33,6 +34,7 @@ constexpr int kExitElevation = 5;
 constexpr int kExitRecovery = 6;
 constexpr int kExitCleanup = 7;
 constexpr int kExitPlatform = 8;
+constexpr int kExitEject = 9;
 
 // Default budgets passed to the engine, in milliseconds. Both are overridable
 // on the command line; the engine enforces its own supported ranges.
@@ -41,7 +43,8 @@ constexpr DWORD kDefaultRecoveryTimeoutMs = 2000;
 
 // Image names can contain any Unicode character. WriteConsoleW ignores the
 // console codepage; pipes and files need bytes in it, so plain wprintf is not
-// used for either.
+// used for either. Non-console handles get UTF-8, since the console codepage
+// varies by locale and would garble non-ASCII names in logs.
 void WriteTo(HANDLE handle, const std::wstring& text) {
     if (!handle || handle == INVALID_HANDLE_VALUE || text.empty())
         return;
@@ -54,16 +57,13 @@ void WriteTo(HANDLE handle, const std::wstring& text) {
         return;
     }
 
-    UINT codepage = GetConsoleOutputCP();
-    if (codepage == 0)
-        codepage = CP_ACP;
     const int needed = WideCharToMultiByte(
-        codepage, 0, text.c_str(), static_cast<int>(text.size()), nullptr, 0,
+        CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), nullptr, 0,
         nullptr, nullptr);
     if (needed <= 0)
         return;
     std::string encoded(static_cast<std::size_t>(needed), '\0');
-    WideCharToMultiByte(codepage, 0, text.c_str(),
+    WideCharToMultiByte(CP_UTF8, 0, text.c_str(),
                         static_cast<int>(text.size()), encoded.data(), needed,
                         nullptr, nullptr);
     DWORD written = 0;
@@ -73,8 +73,11 @@ void WriteTo(HANDLE handle, const std::wstring& text) {
 
 // Minimal, monochrome console presentation: light grey and white only, no
 // bright or saturated colour. Styling is emitted only when the output is a
-// real console with virtual-terminal processing; piped or redirected output
-// is plain text so logs stay clean.
+// real console with virtual-terminal processing enabled via
+// ENABLE_VIRTUAL_TERMINAL_PROCESSING; piped or redirected output is plain text
+// so logs stay clean. The SetConsoleMode call enables VT processing per stream
+// and gates g_color/g_errorColor on its success, so systems that do not
+// support VT sequences (or streams that are not consoles) fall back gracefully.
 namespace ui {
 
 // SGR codes kept deliberately narrow: bold/white for headings and status,
@@ -85,18 +88,32 @@ constexpr const wchar_t* kStatus = L"\x1b[1;97m"; // bold white
 constexpr const wchar_t* kLabel = L"\x1b[37m";    // light grey
 constexpr const wchar_t* kDim = L"\x1b[90m";      // dim grey
 
-bool g_color = false;
-HANDLE g_handle = nullptr;
+bool g_color = false;       // stdout is a console with VT processing
+bool g_errorColor = false;  // stderr is a console with VT processing
+HANDLE g_handle = nullptr;  // stdout
+HANDLE g_error = nullptr;   // stderr
 bool g_lineOpen = false;
 
 void Init() {
     g_handle = GetStdHandle(STD_OUTPUT_HANDLE);
+    g_error = GetStdHandle(STD_ERROR_HANDLE);
+    // Colour is decided per stream: a redirected stderr next to a console
+    // stdout must not receive ANSI codes. Each stream is tested individually
+    // with GetConsoleMode, and VT processing is enabled only when the
+    // SetConsoleMode call succeeds (which it does only on a real console that
+    // supports VT sequences).
     DWORD mode = 0;
     if (g_handle && g_handle != INVALID_HANDLE_VALUE &&
         GetConsoleMode(g_handle, &mode)) {
         if (SetConsoleMode(g_handle,
                            mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING))
             g_color = true;
+    }
+    if (g_error && g_error != INVALID_HANDLE_VALUE &&
+        GetConsoleMode(g_error, &mode)) {
+        if (SetConsoleMode(g_error,
+                           mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING))
+            g_errorColor = true;
     }
 }
 
@@ -106,7 +123,14 @@ std::wstring Paint(const wchar_t* code, const std::wstring& text) {
     return std::wstring(code) + text + kReset;
 }
 
+std::wstring PaintErr(const wchar_t* code, const std::wstring& text) {
+    if (!g_errorColor)
+        return text;
+    return std::wstring(code) + text + kReset;
+}
+
 void Raw(const std::wstring& text) { WriteTo(g_handle, text); }
+void RawErr(const std::wstring& text) { WriteTo(g_error, text); }
 void Line(const std::wstring& text) { Raw(text + L"\n"); }
 
 void Banner() {
@@ -145,12 +169,17 @@ void Done(const std::wstring& headline, const std::wstring& detail) {
 }
 
 void Failed(const std::wstring& headline, const std::wstring& detail) {
+    // Close the step line on stdout first, then report on stderr, so scripts
+    // can separate progress from failures by stream.
     StepAbort(L"failed");
-    Line(L"");
-    Line(L"  " + Paint(kStatus, L"failed") + L" " + Paint(kLabel, headline));
+    if (!g_error || g_error == INVALID_HANDLE_VALUE)
+        return;
+    RawErr(L"\n");
+    RawErr(L"  " + PaintErr(kStatus, L"failed") + L" " +
+           PaintErr(kLabel, headline) + L"\n");
     if (!detail.empty())
-        Line(L"         " + Paint(kDim, detail));
-    Line(L"");
+        RawErr(L"         " + PaintErr(kDim, detail) + L"\n");
+    RawErr(L"\n");
 }
 
 }  // namespace ui
@@ -188,9 +217,13 @@ std::wstring HelpText() {
            L"\n"
            L"usage:\n"
            L"  loonie -i <dll> -o <process.exe|pid>\n"
+           L"  loonie -e <dll> -o <process.exe|pid>\n"
            L"\n"
            L"options:\n"
            L"  -i, --inject <path>     native x64 DLL to load\n"
+           L"  -e, --eject <path>      DLL to unload from the target (path or\n"
+           L"                          base name); calls FreeLibrary via a\n"
+           L"                          remote thread\n"
            L"  -o, --object <target>   target process image name or PID\n"
            L"      --method <mode>     auto (default), thread, hijack or apc:\n"
            L"                          auto   - new thread, else hijack\n"
@@ -204,6 +237,7 @@ std::wstring HelpText() {
            L"      --recovery-timeout <ms>\n"
            L"                          thread-recovery budget, 100-60000"
            L" (default 2000; hijack only)\n"
+           L"      --verbose           dump a detailed operation trace to stderr\n"
            L"  -h, --help              this text\n"
            L"  -V, --version           print version\n"
            L"\n"
@@ -224,11 +258,13 @@ std::wstring HelpText() {
            L"  5 administrator rights required\n"
            L"  6 thread recovery unconfirmed\n"
            L"  7 remote cleanup incomplete\n"
-           L"  8 unsupported host platform\n");
+           L"  8 unsupported host platform\n"
+           L"  9 ejection operation failed\n");
 }
 
 struct Options {
     std::wstring dll;
+    std::wstring ejectDll;
     std::wstring target;
     std::uint32_t timeoutMs = kDefaultTimeoutMs;
     std::uint32_t recoveryMs = kDefaultRecoveryTimeoutMs;
@@ -236,14 +272,18 @@ struct Options {
 
     bool help = false;
     bool version = false;
+    bool verbose = false;
+    bool ejectMode = false;
 
     bool dllSet = false;
+    bool ejectSet = false;
     bool targetSet = false;
     bool timeoutSet = false;
     bool recoverySet = false;
     bool methodSet = false;
     bool helpSet = false;
     bool versionSet = false;
+    bool verboseSet = false;
 };
 
 bool SetValue(std::wstring* destination, bool* seen, const wchar_t* name,
@@ -258,35 +298,6 @@ bool SetValue(std::wstring* destination, bool* seen, const wchar_t* name,
     }
     *seen = true;
     *destination = value;
-    return true;
-}
-
-bool IsAllDigits(const std::wstring& text) {
-    if (text.empty())
-        return false;
-    for (wchar_t ch : text) {
-        if (ch < L'0' || ch > L'9')
-            return false;
-    }
-    return true;
-}
-
-bool ParseUnsigned(const std::wstring& text, std::uint64_t minimum,
-                   std::uint64_t maximum, std::uint32_t* value) {
-    if (!value || !IsAllDigits(text))
-        return false;
-    std::uint64_t parsed = 0;
-    for (wchar_t ch : text) {
-        const std::uint64_t digit = static_cast<std::uint64_t>(ch - L'0');
-        if (parsed > ((std::numeric_limits<std::uint64_t>::max)() - digit) /
-                         10) {
-            return false;
-        }
-        parsed = parsed * 10 + digit;
-    }
-    if (parsed < minimum || parsed > maximum)
-        return false;
-    *value = static_cast<std::uint32_t>(parsed);
     return true;
 }
 
@@ -322,12 +333,25 @@ bool ParseArgs(int argc, wchar_t** argv, Options* options,
                 return false;
             }
             options->versionSet = options->version = true;
+        } else if (argument == L"--verbose") {
+            if (options->verboseSet) {
+                *error = L"duplicate option: --verbose";
+                return false;
+            }
+            options->verboseSet = options->verbose = true;
         } else if (argument == L"-i" || argument == L"--inject") {
             if (!NeedValue(&index, argc, argv, argument, &value, error))
                 return false;
             if (!SetValue(&options->dll, &options->dllSet, L"--inject", value,
                           error))
                 return false;
+        } else if (argument == L"-e" || argument == L"--eject") {
+            if (!NeedValue(&index, argc, argv, argument, &value, error))
+                return false;
+            if (!SetValue(&options->ejectDll, &options->ejectSet, L"--eject",
+                          value, error))
+                return false;
+            options->ejectMode = true;
         } else if (argument == L"-o" || argument == L"--object") {
             if (!NeedValue(&index, argc, argv, argument, &value, error))
                 return false;
@@ -342,7 +366,7 @@ bool ParseArgs(int argc, wchar_t** argv, Options* options,
                 return false;
             }
             std::uint32_t ms = 0;
-            if (!ParseUnsigned(value, 100, 600000, &ms)) {
+            if (!loonie::ParseUnsigned(value, 100, 600000, &ms)) {
                 *error = L"--timeout must be an integer from 100 to 600000 (ms)";
                 return false;
             }
@@ -356,7 +380,7 @@ bool ParseArgs(int argc, wchar_t** argv, Options* options,
                 return false;
             }
             std::uint32_t ms = 0;
-            if (!ParseUnsigned(value, 100, 60000, &ms)) {
+            if (!loonie::ParseUnsigned(value, 100, 60000, &ms)) {
                 *error =
                     L"--recovery-timeout must be an integer from 100 to 60000 "
                     L"(ms)";
@@ -395,13 +419,36 @@ bool ParseArgs(int argc, wchar_t** argv, Options* options,
         return false;
     }
     if (options->help || options->version) {
-        if (options->dllSet || options->targetSet || options->timeoutSet ||
-            options->recoverySet || options->methodSet) {
+        if (options->dllSet || options->ejectSet || options->targetSet ||
+            options->timeoutSet || options->recoverySet ||
+            options->methodSet) {
             *error = L"--help/--version must be used without other options";
             return false;
         }
         return true;
     }
+
+    if (options->dllSet && options->ejectSet) {
+        *error = L"--inject and --eject cannot be combined";
+        return false;
+    }
+
+    if (options->ejectMode) {
+        if (options->methodSet) {
+            *error = L"--method does not apply to --eject";
+            return false;
+        }
+        if (options->recoverySet) {
+            *error = L"--recovery-timeout does not apply to --eject";
+            return false;
+        }
+        if (!options->ejectSet || !options->targetSet) {
+            *error = L"-e and -o are required for ejection";
+            return false;
+        }
+        return true;
+    }
+
     if ((options->method == loonie::InjectMethod::Apc ||
          options->method == loonie::InjectMethod::CreateThread) &&
         options->recoverySet) {
@@ -484,9 +531,9 @@ struct TargetSpec {
 
 bool ParseTargetSpec(const std::wstring& text, TargetSpec* spec,
                      std::wstring* error) {
-    if (IsAllDigits(text)) {
+    if (loonie::IsAllDigits(text)) {
         std::uint32_t pid = 0;
-        if (!ParseUnsigned(text, 1, 0xFFFFFFFFu, &pid)) {
+        if (!loonie::ParseUnsigned(text, 1, 0xFFFFFFFFu, &pid)) {
             *error = L"invalid target PID: " + text;
             return false;
         }
@@ -546,6 +593,17 @@ int ExitCodeFor(loonie::ResultStatus status) {
     }
 }
 
+int EjectExitCodeFor(loonie::EjectStatus status) {
+    switch (status) {
+        case loonie::EjectStatus::Success: return kExitSuccess;
+        case loonie::EjectStatus::InvalidInput: return kExitUsage;
+        case loonie::EjectStatus::TargetUnavailable: return kExitTarget;
+        case loonie::EjectStatus::ModuleNotFound: return kExitEject;
+        case loonie::EjectStatus::OperationFailed: return kExitEject;
+        default: return kExitEject;
+    }
+}
+
 void PrintResult(const loonie::InjectResult& result,
                  const loonie::ProcessInfo& target,
                  const std::wstring& payloadName) {
@@ -574,6 +632,19 @@ void PrintResult(const loonie::InjectResult& result,
     }
 }
 
+void PrintEjectResult(const loonie::EjectResult& result,
+                      const loonie::ProcessInfo& target,
+                      const std::wstring& dllName) {
+    const std::wstring detail = std::to_wstring(result.elapsedMs) + L" ms";
+    if (result.status == loonie::EjectStatus::Success) {
+        ui::Done(dllName + L" unloaded from " + target.imageName + L" (pid " +
+                     std::to_wstring(target.pid) + L")",
+                 detail);
+    } else {
+        ui::Failed(result.message, detail);
+    }
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -585,6 +656,9 @@ int wmain(int argc, wchar_t** argv) {
         ui::Banner();
         return Fail(kExitUsage, argumentError, L"try: loonie --help");
     }
+
+    if (options.verbose)
+        loonie::g_verbose = true;
 
     ui::Banner();
 
@@ -607,6 +681,75 @@ int wmain(int argc, wchar_t** argv) {
     if (!ParseTargetSpec(options.target, &targetSpec, &targetError))
         return Fail(kExitUsage, targetError, L"try: loonie --help");
 
+    // Eject mode: unload a DLL from the target.
+    if (options.ejectMode) {
+        ui::StepBegin(L"Checking privileges");
+        std::wstring elevationError;
+        const Elevation elevation = QueryElevation(&elevationError);
+        if (elevation == Elevation::NotElevated) {
+            return Fail(kExitElevation,
+                        L"administrator rights are required for ejection",
+                        L"launch loonie from an elevated terminal");
+        }
+        if (elevation == Elevation::Unknown)
+            return Fail(kExitElevation, elevationError);
+        ui::StepEnd(L"elevated");
+
+        ui::StepBegin(L"Locating target " + options.target);
+        std::wstring queryError;
+        std::vector<unsigned char> processTable;
+        if (!loonie::QueryProcessTable(&processTable, &queryError))
+            return Fail(kExitTarget, queryError);
+        std::vector<loonie::ProcessInfo> processes;
+        if (!loonie::ParseProcessTable(processTable.data(),
+                                       processTable.size(), &processes,
+                                       &queryError))
+            return Fail(kExitTarget, queryError);
+
+        const std::vector<loonie::ProcessInfo> matches =
+            MatchTargets(processes, targetSpec);
+        if (matches.empty())
+            return Fail(kExitTarget,
+                        L"no running process matches \"" + options.target +
+                            L"\"");
+        if (matches.size() > 1) {
+            ui::StepAbort(L"ambiguous");
+            std::wstring list;
+            for (const auto& process : matches) {
+                if (!list.empty())
+                    list += L"   ";
+                list += L"pid " + std::to_wstring(process.pid) + L" " +
+                        process.imageName;
+            }
+            ui::Failed(L"\"" + options.target + L"\" matches " +
+                           std::to_wstring(matches.size()) +
+                           L" processes; pass a PID instead",
+                       list);
+            return kExitTarget;
+        }
+        const loonie::ProcessInfo& target = matches.front();
+        ui::StepEnd(L"pid " + std::to_wstring(target.pid));
+
+        const loonie::ProgressSink progress =
+            [](loonie::Stage stage, bool begin,
+               const std::wstring& detail) {
+                if (begin) {
+                    std::wstring label = StageLabel(stage);
+                    if (!detail.empty())
+                        label += L" " + detail;
+                    ui::StepBegin(label);
+                } else {
+                    ui::StepEnd(detail);
+                }
+            };
+
+        const loonie::EjectResult ejectResult = loonie::Eject(
+            target, options.ejectDll, options.timeoutMs, progress);
+        PrintEjectResult(ejectResult, target, BaseName(options.ejectDll));
+        return EjectExitCodeFor(ejectResult.status);
+    }
+
+    // Inject mode (default).
     std::wstring resolvedPath;
     std::wstring pathError;
     ui::StepBegin(L"Validating payload");
@@ -619,6 +762,13 @@ int wmain(int argc, wchar_t** argv) {
                     L"payload " + BaseName(options.dll) + L": " +
                         payloadReason);
     }
+    // Digest captured now, re-checked by the engine once the load is
+    // confirmed, so a file swapped in mid-run is detected rather than vouched
+    // for by the earlier validation.
+    std::vector<std::uint8_t> payloadDigest;
+    std::wstring digestError;
+    if (!loonie::HashFileSha256(resolvedPath, &payloadDigest, &digestError))
+        return Fail(kExitPayload, L"cannot hash payload: " + digestError);
     ui::StepEnd(BaseName(resolvedPath) + L" (x64 DLL)");
 
     ui::StepBegin(L"Checking privileges");
@@ -695,14 +845,17 @@ int wmain(int argc, wchar_t** argv) {
         switch (method) {
             case loonie::InjectMethod::Apc:
                 return loonie::InjectApc(target, threads, payload, resolvedPath,
-                                         options.timeoutMs, progress);
+                                         payloadDigest, options.timeoutMs,
+                                         progress);
             case loonie::InjectMethod::CreateThread:
                 return loonie::InjectCreateThread(target, payload, resolvedPath,
+                                                  payloadDigest,
                                                   options.timeoutMs, progress);
             case loonie::InjectMethod::Hijack:
             default:
                 return loonie::InjectHijack(target, threads, payload,
-                                            resolvedPath, options.timeoutMs,
+                                            resolvedPath, payloadDigest,
+                                            options.timeoutMs,
                                             options.recoveryMs, progress);
         }
     };

@@ -24,7 +24,10 @@ restored and recovery is reported `confirmed`. If it is still inside
 stub on its own; if it never does, the thread is left running untouched,
 recovery is reported `unconfirmed` (exit 6), the remote pages are left mapped,
 and Loonie stops rather than hijacking further threads — retrying other threads
-of a loader-locked target only risks disturbing more of it.
+of a loader-locked target only risks disturbing more of it. The stub parks in
+`Sleep(0x7FFFFFFF)`, a kernel wait that burns no CPU, so a thread whose context
+is never restored does not spin a core in the target; a PAUSE loop exists only
+as the fallback should the wait ever return.
 
 ## Thread disturbance
 
@@ -36,6 +39,35 @@ avoids already-suspended threads, but no candidate selection removes the
 disturbance entirely. A restore-confirmed run (exit code 4 with `recovery
 confirmed`) means the thread resumed at its original instruction pointer; it
 does not mean the thread observed no side effects.
+
+## Thread selection heuristic (hijack method)
+
+When the hijack method needs to pick a thread, it scores every non-suspended
+thread in the target and tries them in ascending score order (lower is better).
+The scoring works as follows:
+
+| Condition | Score contribution |
+|---|---|
+| Waiting, reason WrUserRequest (6) or WrQueue (15) | 0 (ideal candidate) |
+| Waiting, any other reason | +10 |
+| Running, Ready, or Standby | +20 |
+| Any other state | +30 |
+| First thread listed (usually the main thread) | +50 |
+| Thread owns a window | +30 |
+| Wait reason is WrCriticalSection (14) | +100 |
+| Kernel-time ratio above 80% | +20 |
+
+The heuristic prefers threads sitting in an idle wait (a message pump, a work
+queue) because they can be safely suspended and resumed with the least
+disturbance. It avoids the main thread to reduce the chance of visible hitches,
+avoids threads holding a critical section to reduce deadlock risk, and
+penalizes threads spending most of their time in kernel mode since suspending
+them mid-syscall is riskier.
+
+If all candidates score equally, they are tried in enumeration order. The
+heuristic is best-effort: it cannot know what a thread is actually doing inside
+user mode, and a thread's wait reason is a snapshot that can change between the
+query and the suspend.
 
 ## Extended processor state (hijack method)
 
@@ -67,7 +99,7 @@ latency-sensitive targets. Trade-offs and residual limits:
   still reference it.
 - `LoadLibraryW`'s return value is not read back (a thread exit code is only 32
   bits); the load is confirmed by walking the loader list and matching the
-  module name, as with the APC method.
+  module's full path, as with the APC method.
 - Some hardened or protected targets allow memory operations but block remote
   thread creation (`NtCreateThreadEx` returns access-denied). `--method auto`
   falls back to hijacking in that case; `--method thread` reports the failure.
@@ -79,21 +111,103 @@ latency-sensitive targets. Trade-offs and residual limits:
   well-known injection signature and is visible to the security software
   described below.
 
-## The APC method is best-effort and leaves one page mapped
+## The APC method
 
-`--method apc` queues `LoadLibraryW` as a user-mode APC onto the target's
-threads instead of hijacking one. It disturbs no thread context, so there is
-no recovery step, no extended-state problem, and no timing hazard from a
-suspended thread. The trade-offs: a user APC runs only when a thread enters an
-*alertable* wait, so if no target thread becomes alertable within `--timeout`
-the DLL does not load (and may load later, once one does); `LoadLibraryW`'s
-return value and `GetLastError` are not captured, so the load is confirmed by
-walking the loader list and matching the module name, not by a returned
-handle — which also means a timeout cannot distinguish a thread that never
-became alertable from one that ran `LoadLibraryW` and saw it fail; and one
-small page holding the DLL path is intentionally left mapped,
-because a queued APC that has not yet fired still references it and a user APC
-cannot be cancelled. The page is reclaimed when the target process exits.
+`--method apc` queues `LoadLibraryW` as a user-mode APC instead of hijacking a
+thread. It disturbs no thread context, so there is no recovery step, no
+extended-state problem, and no timing hazard from a suspended thread.
+
+On Windows 10 2004 and newer, Loonie queues a *special* user APC with
+`QueueUserAPC2` on exactly one thread, chosen for delivery speed: a thread
+already in a non-suspended wait first, then runnable threads. A special APC is
+delivered on the next interruptible wait of any kind, not only an alertable
+one, and because only one is queued the payload's `DllMain` cannot run twice
+from concurrent deliveries.
+
+On older systems the classic alertable-only `QueueUserAPC` is sprayed on every
+usable thread to maximise the chance one fires. Two threads becoming alertable
+around the same time will each run `LoadLibraryW`; the loader lock serialises
+them and the second returns the existing module's handle, but a payload that
+counts `DllMain` invocations will see two.
+
+Trade-offs either way: a queued APC runs only when its thread reaches a wait
+(interruptible for the special APC, alertable for the classic one), so if none
+does within `--timeout` the DLL does not load — and may load later, once one
+does. `LoadLibraryW`'s return value and `GetLastError` are not captured, so the
+load is confirmed by walking the loader list and matching the module's full
+path, not by a returned handle — which also means a timeout cannot distinguish
+a thread that never became interruptible from one that ran `LoadLibraryW` and
+saw it fail. And one small page holding the DLL path is intentionally left
+mapped, because a queued APC that has not yet fired still references it and a
+user APC cannot be cancelled. The page is reclaimed when the target process
+exits.
+
+## Ejection
+
+`--eject` calls `FreeLibrary` via a remote thread (`NtCreateThreadEx`) in the
+target, then re-walks the loader list to confirm the module is gone. It has
+the same visibility to security software as `--method thread` and the same
+sensitivity to `NtCreateThreadEx` being blocked by hardened targets.
+
+Limitations specific to ejection:
+
+- Ejection decrements the module's reference count by one. If the DLL was
+  loaded more than once, or if something inside the target holds an extra
+  reference, `FreeLibrary` returns success but the module stays mapped. Loonie
+  detects this (the loader-list walk still finds the module) and reports it as
+  a failure (exit 9).
+- A DLL whose `DllMain(DLL_PROCESS_DETACH)` blocks, deadlocks, or crashes
+  will hang or crash the target, the same as a bad `DLL_PROCESS_ATTACH`.
+  Loonie's timeout covers the wait for the remote thread, but cannot unwind a
+  stuck detach.
+- The module is matched first by full path, then by base file name. A base-name
+  match can be ambiguous if two modules share a file name; in that case the
+  first match in enumeration order is unloaded.
+- `--method` and `--recovery-timeout` do not apply to ejection.
+
+## Payload file identity
+
+The payload is validated and hashed before the target is opened, and the
+on-disk file is hashed again once the load is confirmed. A file swapped in
+between validation and load is therefore reported as a failure (exit 4)
+instead of being vouched for by the earlier checks. What the guard cannot do
+is undo the load: the module in the target is whatever the file system served
+at load time, and the message says exactly that.
+
+## Module matching and export resolution
+
+- The target's kernel32 base is read from its own loader list, and export
+  addresses are that base plus the RVA taken from this process's copy. If the
+  target's loader list does not show the module, or the export is missing, the
+  run fails instead of embedding a guessed address.
+- The APC and thread methods confirm a load by matching the payload's full
+  path against the loader's `FullDllName` (drive paths are converted to NT
+  form for the compare). Two different DLLs that share a file name cannot be
+  confused; a UNC-served payload has no drive to convert, so such a run
+  reports the load as unverified rather than guessing.
+- A loader walk that reaches its 4096-module cap reports `unverified` rather
+  than claiming the module is absent.
+- The process enumeration's `ImageName` field is matched as a bare image name.
+  That is what current Windows 10/11 puts there; if a release changes the
+  field's contents, name matching needs revisiting. PID targeting is
+  unaffected.
+
+## Exceptions inside the payload
+
+The stub is raw machine code with no unwind registration, so an exception that
+escapes the payload's `DllMain` — or anything under `LoadLibraryW` — cannot
+unwind correctly through it and is likely to terminate the process. This is
+the same class of hazard as the loader-lock deadlock above, and it is not
+worked around: a DLL whose `DllMain` throws is unsafe under any mechanism that
+runs the loader on a borrowed thread.
+
+## Recovery timing
+
+A thread that entered the stub but did not finish inside `--timeout` gets one
+recovery window of up to `--recovery-timeout` to return to the stub on its
+own, so a run can extend past `--timeout` by that window, once. Recovery is
+safety, not load work: shortening it by the load budget is what would leave a
+thread un-restored.
 
 ## Recovery failure leaves memory mapped
 
@@ -158,5 +272,9 @@ or reversed by such software. This is expected and not worked around.
   only to a thread that has demonstrably begun running the stub, so a load still
   in progress is not abandoned early while a stuck candidate no longer swallows
   the whole budget.
+- `--verbose` writes a `[trace]`-prefixed log to stderr showing each internal
+  step: input validation, process identity, memory allocation, thread scoring,
+  APC availability, liveness probe decisions, and remote call results. It is
+  safe for all methods and does not change any behavior.
 - The payload must be a native x64 DLL image on disk; scripts, payload
   staging, or other injection methods are out of scope.
