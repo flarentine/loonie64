@@ -232,7 +232,7 @@ nt::Status Allocate(HANDLE process, SIZE_T size, ULONG protect, void** out) {
 }
 
 std::wstring FileNameOf(const std::wstring& path) {
-    const size_t slash = path.find_last_of(L"\\/");
+    const std::size_t slash = path.find_last_of(L"\\/");
     return slash == std::wstring::npos ? path : path.substr(slash + 1);
 }
 
@@ -1247,7 +1247,7 @@ InjectResult InjectHijack(const ProcessInfo& target,
     const ULONGLONG stackTop = dataBase + stackOffset + kStackSize - 0x40;
 
     unsigned char stub[kStubCapacity]{};
-    const size_t stubLength =
+    const std::size_t stubLength =
         EmitStub(stub, sizeof(stub), loadLibrary, getLastError, setEvent,
                  sleepApi, reinterpret_cast<ULONGLONG>(remoteEvent),
                  pathAddress, moduleAddress, errorAddress, doneAddress);
@@ -1348,7 +1348,7 @@ InjectResult InjectHijack(const ProcessInfo& target,
     };
 
     std::vector<Candidate> candidates;
-    for (size_t i = 0; i < threads.size(); ++i) {
+    for (std::size_t i = 0; i < threads.size(); ++i) {
         const ThreadInfo& thread = threads[i];
         if (thread.state == nt::kThreadTerminated)
             continue;
@@ -1426,7 +1426,7 @@ InjectResult InjectHijack(const ProcessInfo& target,
     bool loaded = false;
     bool attempted = false;
 
-    for (size_t index = 0; index < candidates.size() && !loaded; ++index) {
+    for (std::size_t index = 0; index < candidates.size() && !loaded; ++index) {
         const Candidate& candidate = candidates[index];
         if (GetTickCount64() >= overallDeadline)
             break;

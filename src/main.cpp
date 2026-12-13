@@ -14,9 +14,7 @@
 
 namespace {
 
-// The version is defined by CMakeLists.txt (project(... VERSION ...)) so that
-// the binary and the documentation share one source of truth. The fallback
-// keeps ad-hoc compiles working.
+// Defined by CMakeLists.txt; the fallback keeps ad-hoc compiles working.
 #ifndef LOONIE_VERSION
 #define LOONIE_VERSION L"0.0.0+unknown"
 #endif
@@ -71,13 +69,9 @@ void WriteTo(HANDLE handle, const std::wstring& text) {
               &written, nullptr);
 }
 
-// Minimal, monochrome console presentation: light grey and white only, no
-// bright or saturated colour. Styling is emitted only when the output is a
-// real console with virtual-terminal processing enabled via
-// ENABLE_VIRTUAL_TERMINAL_PROCESSING; piped or redirected output is plain text
-// so logs stay clean. The SetConsoleMode call enables VT processing per stream
-// and gates g_color/g_errorColor on its success, so systems that do not
-// support VT sequences (or streams that are not consoles) fall back gracefully.
+// Monochrome console presentation.  VT sequences are emitted only when
+// SetConsoleMode enables ENABLE_VIRTUAL_TERMINAL_PROCESSING on the stream;
+// piped or redirected output is plain text.
 namespace ui {
 
 // SGR codes kept deliberately narrow: bold/white for headings and status,
@@ -97,11 +91,8 @@ bool g_lineOpen = false;
 void Init() {
     g_handle = GetStdHandle(STD_OUTPUT_HANDLE);
     g_error = GetStdHandle(STD_ERROR_HANDLE);
-    // Colour is decided per stream: a redirected stderr next to a console
-    // stdout must not receive ANSI codes. Each stream is tested individually
-    // with GetConsoleMode, and VT processing is enabled only when the
-    // SetConsoleMode call succeeds (which it does only on a real console that
-    // supports VT sequences).
+    // Each stream is tested and enabled independently: a redirected stderr
+    // next to a console stdout must not receive VT codes.
     DWORD mode = 0;
     if (g_handle && g_handle != INVALID_HANDLE_VALUE &&
         GetConsoleMode(g_handle, &mode)) {
@@ -141,8 +132,7 @@ void Banner() {
     Line(L"");
 }
 
-// A step is announced, then closed with a short status word on the same line,
-// so the run reads as an ordered checklist.
+// A step opens and closes on one line so the run reads as a checklist.
 void StepBegin(const std::wstring& label) {
     Raw(L"  " + Paint(kDim, L"-") + L" " + Paint(kLabel, label) +
         Paint(kDim, L" ... "));
