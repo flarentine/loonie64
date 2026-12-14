@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace loonie {
 
@@ -47,6 +48,15 @@ PeInfo ReadPeFile(const std::wstring& path);
 
 // Check the policy required by this build: a native x64 DLL.
 bool IsSupportedPayload(const PeInfo& info, std::wstring* reason);
+
+// Size of one SHA-256 digest in bytes.
+constexpr std::size_t kSha256Bytes = 32;
+
+// Stream the whole file through SHA-256 and return the 32-byte digest. Reads
+// in 1 MiB chunks; refuses nothing except unreadable or shrinking files (the
+// size policy lives in IsSupportedPayload).
+bool HashFileSha256(const std::wstring& path, std::vector<std::uint8_t>* digest,
+                    std::wstring* error);
 
 const wchar_t* PeStatusName(PeStatus status);
 const wchar_t* PeMachineName(PeMachine machine);

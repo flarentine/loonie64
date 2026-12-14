@@ -27,172 +27,168 @@
 ---
 
 > [!WARNING]
-> This is experimental. Moving another process's threads around can crash or
-> freeze it. Only point it at processes you own or have permission to test. The
-> rough edges are written up in [LIMITATIONS.md](LIMITATIONS.md).
+> Experimental software. Moving another process's threads around can crash or
+> freeze it. Only use on processes you own or have permission to test.
+> See [LIMITATIONS.md](LIMITATIONS.md) for details.
 
 ## About
 
-Loonie64 loads a native x64 DLL into a process that is already running. By
-default it creates a new thread inside the target and calls `LoadLibraryW` from
-there, so none of the program's own threads get touched. If the process will not
-let it start a thread, it hijacks one instead. There is an APC mode as well.
-Whichever route it takes, it then reads the target's own loader list to make
-sure the DLL really loaded, so a success message means the module is genuinely
-there.
+Loonie64 injects a native x64 DLL into a running process. By default it creates
+a remote thread to call `LoadLibraryW`, keeping every existing thread untouched.
+If thread creation is blocked, it falls back to hijacking one instead. An APC
+mode is also available.
+
+After loading, it walks the target's own module list to confirm the DLL is
+genuinely present. It can also unload a DLL with `--eject`, and `--verbose`
+dumps a full operation trace.
 
 ## Demonstration
-
-One run against a small multi-threaded test host, shown from both sides. It uses
-the thread creation technique: Loonie makes a new thread inside the target to run
-the load.
 
 <p align="center">
   <img src="https://github.com/user-attachments/assets/09595cb7-1392-4c28-b1b8-aee0f682e07d" alt="Loonie64 injecting payload.dll into testhost.exe" width="677">
 </p>
 <p align="center">
-  <sub>Loonie64 checks the payload, creates a thread in the target to call
-  <code>LoadLibraryW</code>, and finds the module in the loader list. Nothing
-  else in the process is disturbed.</sub>
+  <sub>Loonie64 creates a thread in the target, calls <code>LoadLibraryW</code>,
+  and confirms the module via the loader list.</sub>
 </p>
 
 <p align="center">
   <img src="https://github.com/user-attachments/assets/37efa59a-c0d2-4c0f-a060-67270b2edafd" alt="The injected payload printing its confirmation inside the target's console" width="634">
 </p>
 <p align="center">
-  <sub>The same run from the target's console: the injected
-  <code>payload.dll</code> prints its confirmation, running on the thread
-  Loonie64 made for it.</sub>
+  <sub>The target's console: <code>payload.dll</code> prints its confirmation
+  from the thread Loonie64 created.</sub>
 </p>
 
-## What it does
+## Methods
 
-Four ways in, chosen for you unless you ask for a specific one:
-
-| Method | How it loads the DLL | Good to know |
+| Method | How it works | Notes |
 |---|---|---|
-| `auto` *(default)* | Creates a thread, hijacks if that is blocked | The right pick for most programs |
-| `thread` | Runs `LoadLibraryW` on a brand new thread | Leaves every existing thread alone |
-| `hijack` | Redirects one existing thread through a stub | Saves and restores its AVX/AVX-512 state |
-| `apc` | Queues a `LoadLibraryW` APC | Fires when a thread next waits alertably |
+| `auto` *(default)* | Creates a thread, falls back to hijack if blocked | Best for most targets |
+| `thread` | Runs `LoadLibraryW` on a new remote thread | Leaves every existing thread alone |
+| `hijack` | Redirects an existing thread through a stub | Saves and restores AVX/AVX-512 state |
+| `apc` | Queues a `LoadLibraryW` APC | Fires on the next interruptible wait - special APC on Windows 10 2004+, alertable spray on older builds |
 
-A few things it is careful about:
+**What it checks:**
 
-- It confirms the load by walking the target's own module list rather than
-  trusting the handle it got back. A module that was already loaded is reported
-  apart from one this run brought in.
-- When a load fails it reads the target's `GetLastError` and tells you the Win32
-  reason.
-- Recovery and cleanup each get their own result. If a hijacked thread could not
-  be put back cleanly, it says so instead of calling the run a success.
-- It waits on a signal from inside the target rather than polling, and never
-  pins a core.
-- It checks the payload before it opens the target, refuses a name that matches
-  more than one process, and catches a PID or TID that got reused mid run.
-- Static C++ runtime, no external libraries.
+- Confirms the load by walking the target's module list, not just trusting the returned handle
+- Hashes the payload before and after loading - a file swapped mid-run is caught
+- Resolves exports from the target's own loader list, never from this process
+- Reads `GetLastError` from the target on failure and reports the Win32 reason
+- Reports recovery and cleanup separately - if a hijacked thread could not be restored, it says so
+- Scores candidate threads before hijacking: prefers idle waits, avoids the main thread and threads holding critical sections
 
 ## Requirements
 
-- Windows 10 (1709 or newer) or Windows 11, 64-bit. It will not touch WOW64/x86
-  or ARM64 processes.
-- Visual Studio 2022 or the 2022 Build Tools, with the "Desktop development with
-  C++" workload (the MSVC x64 compiler and a Windows SDK).
-- CMake 3.21 or newer. The copy that ships with Visual Studio is fine.
+- Windows 10 (1709+) or Windows 11, 64-bit only
+- Visual Studio 2022 or Build Tools with the C++ desktop workload
+- CMake 3.21+
 
 ## Build
-
-Clone it:
 
 ```powershell
 git clone https://github.com/flarentine/loonie64
 cd loonie64
 ```
 
-Run the helper script. It finds your toolchain, configures for x64 and builds
-Release:
+Using the helper script:
 
 ```powershell
 .\build.ps1
 ```
 
-Prefer plain CMake? From a Developer PowerShell for VS 2022:
+Or plain CMake from a Developer PowerShell:
 
 ```powershell
 cmake -S . -B build -A x64
 cmake --build build --config Release
 ```
 
-Either way the binary lands at `build\bin\Release\loonie.exe`.
+Output: `build\bin\Release\loonie.exe`
 
 ## Usage
 
-```text
-loonie -i <dll> -o <process.exe|pid>
+### Inject
 
-  -i, --inject <path>     native x64 DLL to load
-  -o, --object <target>   target process image name or PID
-      --method <mode>     auto (default), thread, hijack, or apc
-      --timeout <ms>      how long to wait for the load, 100 to 600000
-                          (default 8000)
+```text
+loonie -i <dll> -o <target>
+
+  -i, --inject <path>       DLL to load
+  -o, --object <target>     process name or PID
+      --method <mode>       auto | thread | hijack | apc
+      --timeout <ms>        load timeout, 100-600000 (default 8000)
       --recovery-timeout <ms>
-                          how long to confirm a hijacked thread, 100 to 60000
-                          (default 2000; hijack only)
-  -h, --help              show help
-  -V, --version           show version
+                            hijack recovery, 100-60000 (default 2000)
+      --verbose             operation trace to stderr
+  -h, --help
+  -V, --version
 ```
-
-A few examples:
 
 ```text
-loonie -i plugin.dll -o 4712
 loonie -i plugin.dll -o target.exe
+loonie -i plugin.dll -o 4712
 loonie -i plugin.dll -o target.exe --method hijack
+loonie -i plugin.dll -o target.exe --verbose
 ```
 
-Leave `--method` off and `auto` handles it: a new thread first, hijack if the
-target blocks that. Reach for `--method apc` when you want the quietest option
-and can wait for a thread to hit an alertable wait.
+### Eject
 
-Image names are matched without case. If a name has no extension and nothing
-matches, `.exe` is tried. If the name hits more than one process, Loonie lists
-them and stops so you can pass a PID. Injection needs administrator rights, and
-the payload and your elevation are checked before any target is opened.
+```text
+loonie -e <dll> -o <target>
+
+  -e, --eject <path|name>   DLL to unload
+  -o, --object <target>     process name or PID
+      --timeout <ms>        unload timeout, 100-600000 (default 8000)
+      --verbose             operation trace to stderr
+```
+
+```text
+loonie -e payload.dll -o target.exe
+loonie -e C:\full\path\payload.dll -o 4712
+```
+
+Ejection calls `FreeLibrary` via a remote thread and re-walks the loader list
+to confirm removal. Full path is matched first, then base name.
+
+### Notes
+
+- Image names are case-insensitive. If no extension is given, `.exe` is tried.
+- Ambiguous names are listed so you can pass a PID instead.
+- Requires administrator rights - checked before any target is opened.
+- `--verbose` writes `[trace]`-prefixed lines to stderr.
 
 ## Exit codes
 
 | Code | Meaning |
 |:---:|---|
 | 0 | Success |
-| 1 | Usage or argument error |
-| 2 | Target missing, ambiguous, wrong architecture, or unavailable |
-| 3 | Payload invalid, unreadable, or unsupported |
+| 1 | Bad arguments |
+| 2 | Target missing, ambiguous, or wrong architecture |
+| 3 | Payload invalid or unreadable |
 | 4 | Injection failed, target left safe |
-| 5 | Administrator rights required |
-| 6 | Thread recovery not confirmed |
+| 5 | Needs administrator |
+| 6 | Thread recovery unconfirmed |
 | 7 | Remote cleanup incomplete |
 | 8 | Unsupported host |
+| 9 | Ejection failed |
 
-Code 4 means the load did not happen but the target was either never touched or
-put back the way it was. On code 6 the remote pages are left in place on
-purpose, since freeing them while the thread might still be running there could
-crash the target.
+Code 4: the target was never touched or was restored. Code 6: remote pages are
+kept mapped because the thread may still be running in them. Code 9: module not
+found, `FreeLibrary` failed, or module still present after the call.
 
 ## Limitations
 
-A green result does not make any method free of cost. `LoadLibraryW` always runs
-under the target's loader lock, so a DLL that blocks or does too much in
-`DllMain` can still hang or destabilize the process. The hijack method also
-shifts the timing of the thread it borrows. The loader-list check is best effort
-and will say "unverified" when it cannot read the list. And none of this hides:
-a cross-process write, a new remote thread, or a swapped thread context are
-exactly what security software and game anti-cheat watch for, and Loonie does
-nothing to dodge them. [LIMITATIONS.md](LIMITATIONS.md) goes through each one.
+A successful load does not make it free of cost. `LoadLibraryW` always runs
+under the loader lock - a DLL that blocks in `DllMain` can still hang the
+process. The hijack method shifts the timing of whatever thread it borrows.
+Cross-process writes, remote threads, and swapped contexts are exactly what
+security software watches for, and Loonie does nothing to hide from them.
+See [LIMITATIONS.md](LIMITATIONS.md) for the full breakdown.
 
 ## Safety and intended use
 
-Loonie64 is for research and testing on processes you own or are cleared to
-touch. Do not use it where a crash would cause real harm, or against software
-you have no permission to modify.
+Loonie64 is for research and testing on processes you own or are authorized to
+modify. Do not use it where a crash would cause real harm.
 
 ## License
 

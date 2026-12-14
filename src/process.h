@@ -26,6 +26,11 @@ struct ThreadInfo {
     // system table did not report one. Used to detect TID reuse between
     // enumeration and opening the thread.
     ULONGLONG creationTime = 0;
+    // Cumulative kernel and user time in 100 ns units, from the system process
+    // table. Used by the hijack thread-selection heuristic to avoid threads
+    // that spend most of their time in kernel mode.
+    LONGLONG kernelTime = 0;
+    LONGLONG userTime = 0;
 };
 
 struct ProcessWindow {

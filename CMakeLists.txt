@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 
-project(loonie VERSION 0.6.0 LANGUAGES CXX)
+project(loonie VERSION 0.7.0 LANGUAGES CXX)
 
 if(NOT WIN32)
     message(FATAL_ERROR "loonie is a Windows-only project")
@@ -27,39 +27,49 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
-add_executable(loonie
-    src/main.cpp
-    src/engine.cpp
-    src/nt_api.cpp
-    src/pe.cpp
-    src/process.cpp
-)
-
-target_include_directories(loonie PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
-
-target_compile_definitions(loonie PRIVATE
+set(LOONIE_DEFINITIONS
     WIN32_LEAN_AND_MEAN
     NOMINMAX
     UNICODE
     _UNICODE
     # Windows 10 1709 is the first release with IsWow64Process2.
     _WIN32_WINNT=0x0A00
-    # The version lives here and nowhere else; main.cpp reads it at compile time.
-    LOONIE_VERSION=L\"${PROJECT_VERSION}\"
 )
 
-target_compile_options(loonie PRIVATE
+set(LOONIE_CXX_OPTIONS
     /W4
     /WX
     /permissive-
     /Zc:__cplusplus
     /utf-8
     /EHsc
+    /guard:cf
+    /sdl
 )
+
+# The version lives here and nowhere else; main.cpp reads it at compile time.
+add_executable(loonie
+    src/main.cpp
+    src/engine.cpp
+    src/nt_api.cpp
+    src/pe.cpp
+    src/process.cpp
+    src/stub.cpp
+)
+
+target_include_directories(loonie PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+
+target_compile_definitions(loonie PRIVATE
+    ${LOONIE_DEFINITIONS}
+    LOONIE_VERSION=L\"${PROJECT_VERSION}\"
+)
+
+target_compile_options(loonie PRIVATE ${LOONIE_CXX_OPTIONS})
 
 target_link_libraries(loonie PRIVATE
     user32
     advapi32
+    bcrypt
 )
 
 # Injection requires elevation, which is enforced at runtime only when an
@@ -68,4 +78,7 @@ target_link_libraries(loonie PRIVATE
 target_link_options(loonie PRIVATE
     "/MANIFEST:EMBED"
     "/MANIFESTUAC:level='asInvoker' uiAccess='false'"
+    "/GUARD:CF"
+    "/CETCOMPAT"
 )
+
