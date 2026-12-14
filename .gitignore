@@ -3,8 +3,15 @@
 /out/
 /cmake-build-*/
 /build-*/
-/Testing/
 /compile_commands.json
+
+# Test and CI artifacts
+/Testing/
+/test/
+/tests/
+/e2e/
+/.github/
+*.log
 
 # CMake files written by an in-source configuration
 /CMakeCache.txt
@@ -43,6 +50,12 @@
 /.idea/
 *.swp
 *~
+
+# Package and install output
+*.nupkg
+*.msi
+*.zip
+_CPack_Packages/
 
 # Windows and office temporary files
 Thumbs.db
