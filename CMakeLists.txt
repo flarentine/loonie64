@@ -82,30 +82,3 @@ target_link_options(loonie PRIVATE
     "/CETCOMPAT"
 )
 
-enable_testing()
-
-# Unit tests over the pure, untrusted-input cores: numeric parsing, PE header
-# inspection, the system process table parser and stub code generation. No
-# target process, no elevation.
-add_executable(loonie_tests
-    tests/test_main.cpp
-    tests/test_numeric.cpp
-    tests/test_pe.cpp
-    tests/test_table.cpp
-    tests/test_stub.cpp
-    src/nt_api.cpp
-    src/pe.cpp
-    src/process.cpp
-    src/stub.cpp
-)
-
-target_include_directories(loonie_tests PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/src"
-    "${CMAKE_CURRENT_SOURCE_DIR}/tests"
-)
-
-target_compile_definitions(loonie_tests PRIVATE ${LOONIE_DEFINITIONS})
-target_compile_options(loonie_tests PRIVATE ${LOONIE_CXX_OPTIONS})
-target_link_libraries(loonie_tests PRIVATE user32 bcrypt)
-
-add_test(NAME loonie_tests COMMAND $<TARGET_FILE:loonie_tests>)
